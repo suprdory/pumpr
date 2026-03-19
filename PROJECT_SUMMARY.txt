@@ -1,0 +1,155 @@
+================================================================================
+PUMPR - Snowboard Pumping Game
+Project Summary & Continuation Guide
+Last Updated: 2026-03-18
+================================================================================
+
+CONCEPT
+-------
+A 2D side-scrolling snowboard game focused on the "pumping" mechanic - using
+body weight transfer to gain speed on terrain without pushing or pedaling.
+Similar to how skateboarders pump on halfpipes or BMX riders pump through
+rollers.
+
+LONG TERM GOAL
+--------------
+Create an engaging mini-game where players master the timing of pump/pull
+actions to maximize speed through procedurally generated terrain. Success
+comes from reading the terrain and timing weight shifts - pumping (pushing
+down) at the bottom of dips and pulling (lifting weight) over crests.
+
+TECH STACK
+----------
+- Vanilla JavaScript (no frameworks)
+- HTML5 Canvas for rendering
+- Target: Touchscreen devices + keyboard controls
+
+================================================================================
+CURRENT IMPLEMENTATION STATUS
+================================================================================
+
+COMPLETED (v0.1)
+----------------
+1. Basic HTML page with canvas (800x600)
+2. Character physics model:
+   - Board: Contact point that follows terrain
+   - Mass: Rider's center of mass, connected to board by spring
+   - Spring dynamics with configurable constants:
+     * REST_LENGTH: 50px (neutral stance)
+     * MIN_LENGTH: 25px (crouched/pumping)
+     * MAX_LENGTH: 80px (extended/pulling)
+     * SPRING_CONSTANT: 0.15
+     * DAMPING: 0.92
+
+3. Simple procedural terrain:
+   - Rolling hills using sine waves
+   - Infinite scrolling (generates new terrain as you move)
+   - Linear interpolation for height/slope queries
+
+4. Controls:
+   - Keyboard: SPACE = pump, SHIFT = pull
+   - Touch: Touch = pump, Swipe up = pull
+
+5. Basic rendering:
+   - Sky gradient background
+   - White snow terrain
+   - Green board (rotates with slope)
+   - Colored circle for rider (yellow=neutral, red=pump, cyan=pull)
+   - Debug display: spring length, speed
+
+FILES
+-----
+- index.html    : Page structure, styling, canvas element
+- game.js       : All game logic (physics, terrain, rendering, input)
+
+================================================================================
+PLANNED FEATURES / TODO
+================================================================================
+
+PHYSICS IMPROVEMENTS (Priority: High)
+-------------------------------------
+[ ] Better pump/pull effect on speed - currently minimal impact
+[ ] Implement proper energy transfer: pump at dip bottom = speed gain
+[ ] Add momentum conservation when terrain curvature changes
+[ ] Consider adding airtime mechanics (small jumps off crests)
+
+TERRAIN GENERATION (Priority: High)
+-----------------------------------
+[ ] More interesting procedural generation (varied features)
+[ ] Add terrain types: rollers, berms, drops, flat sections
+[ ] Difficulty progression (steeper, more technical terrain)
+[ ] Seeded generation for shareable "runs"
+
+GAME MECHANICS (Priority: Medium)
+---------------------------------
+[ ] Score/distance tracking
+[ ] Speed records / personal bests
+[ ] Energy/stamina system (can't pump forever)
+[ ] Crash detection (over-extension, wrong timing penalties)
+
+VISUALS (Priority: Medium)
+--------------------------
+[ ] Proper character sprite/animation (stick figure at minimum)
+[ ] Particle effects (snow spray, speed lines)
+[ ] Background parallax layers (mountains, trees)
+[ ] Day/night or weather variations
+
+AUDIO (Priority: Low)
+---------------------
+[ ] Wind/speed sound effects
+[ ] Pump/landing sounds
+[ ] Background music
+
+POLISH (Priority: Low)
+----------------------
+[ ] Start screen / menu
+[ ] Mobile-responsive canvas sizing
+[ ] Settings (sensitivity, controls)
+[ ] Tutorial / how-to-play
+
+================================================================================
+TECHNICAL NOTES FOR CONTINUATION
+================================================================================
+
+KEY PHYSICS CONCEPTS
+--------------------
+The core mechanic relies on Newton's 3rd law:
+- When rider PUMPS (compresses spring), they push INTO the ground
+  -> At dip bottom: increases normal force = more grip = can accelerate
+- When rider PULLS (extends spring), they lift weight FROM ground
+  -> At crest top: reduces normal force = less friction = maintain speed
+
+Current implementation has the framework but the speed gain from proper
+pump timing is subtle. This needs tuning.
+
+CODE STRUCTURE
+--------------
+game.js is organized as:
+1. Constants (physics params)
+2. Game state object
+3. Character object (board + mass positions/velocities)
+4. Terrain object (points array, generate/query/draw methods)
+5. updatePhysics() - called each frame
+6. draw() - renders everything
+7. gameLoop() - requestAnimationFrame loop
+8. Input handlers (keyboard + touch)
+9. Initialization
+
+KNOWN ISSUES
+------------
+- Terrain generation uses absolute X coordinates mixed with scroll offset
+  which can cause slight inconsistencies
+- No bounds checking if player somehow goes backwards
+- Touch controls could be more intuitive (maybe two-zone tap instead)
+
+================================================================================
+HOW TO RUN
+================================================================================
+Simply open index.html in a web browser. No build step or server required.
+
+For development, use browser dev tools console to inspect game state:
+- character.boardVelX shows current speed
+- character.springLength shows current spring compression
+- terrain.points shows terrain data
+
+================================================================================
