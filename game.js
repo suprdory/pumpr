@@ -797,10 +797,24 @@ function draw() {
 }
 
 // Game loop
+let lastTimestamp = 0;
+let accumulator  = 0;
+const TICK_MS    = 16;           // fixed physics timestep
+
 function gameLoop(timestamp) {
+    const elapsed = timestamp - lastTimestamp;
+    lastTimestamp = timestamp;
     game.time = timestamp;
-    
-    updatePhysics(16);
+
+    // Accumulate real time, but cap to avoid spiral of death after tab-away
+    accumulator += Math.min(elapsed, 64);
+
+    // Step physics in fixed increments
+    while (accumulator >= TICK_MS) {
+        updatePhysics(TICK_MS);
+        accumulator -= TICK_MS;
+    }
+
     draw();
     
     if (game.running) {
