@@ -14,23 +14,25 @@ canvas.height = 600;
 
 // --- Physics ---
 const GRAVITY       = 0.5;
-const FRICTION       = 0.001;  // drag coefficient (force ∝ v²)
-const FRICTION_NORMAL_PROP = false; // if true, drag also scales with normal force
+const FRICTION       = 0.00;  // surface drag coefficient (force ∝ v²)
+const FRICTION_NORMAL_PROP = false; // if true, surface drag also scales with normal force
+const AIR_RESISTANCE = 0.001; // air drag coefficient (deceleration = AIR_RESISTANCE * v²)
+const PUMP_GAIN     = 0.5;    // board force gain from spring extension rate (rider's d²y/dt² effect)
 
 // --- Character ---
 const RIDER_MASS     = 1.0;    // upper body mass
 const BOARD_MASS     = 0.5;    // lower body + board mass
 const SPRING_K       = 0.55;   // spring stiffness
 const SPRING_DAMP    = 0.30;   // spring velocity damping
-const REST_LENGTH    = 50;     // neutral leg length (px)
+const REST_LENGTH    = 55;     // neutral leg length (px)
 const MIN_LENGTH     = 25;     // crouched (px)
 const MAX_LENGTH     = 80;     // extended (px)
 
 // --- Terrain ---
-const TERRAIN_SEED           = 233;  // change for a different run
+const TERRAIN_SEED           = 1;  // change for a different run
 const TERRAIN_START_Y        = 300;    // ground height at worldX = 0
-const TERRAIN_MEAN_SLOPE     = 0.2;   // downhill gradient (px drop per px horizontal)
-const TERRAIN_ROLLER_HEIGHT  = 30;     // primary roller amplitude (px) – ~rest length
+const TERRAIN_MEAN_SLOPE     = 0.25;   // downhill gradient (px drop per px horizontal)
+const TERRAIN_ROLLER_HEIGHT  = 50;     // primary roller amplitude (px) – ~rest length
 const TERRAIN_ROLLER_LENGTH  = 150;    // primary roller wavelength (px) – ~3× height
 const TERRAIN_DETAIL         = 0.0;    // secondary detail amplitude relative to primary (0-1)
 const TERRAIN_STEP           = 10;      // drawing sample interval (px)
@@ -39,19 +41,19 @@ const TERRAIN_STEP           = 10;      // drawing sample interval (px)
 const CAMERA_TARGET_Y        = 300;    // where on screen the mean ground level should sit (px from top)
 const CAMERA_LOOKAHEAD       = 0.30;   // how far ahead of centre the camera leads (0 = centred, 0.5 = right edge)
 const BOARD_MAX_ANGULAR_RATE = 0.02;   // max board rotation speed (radians/frame)
-const DRAW_BEAVER            = true;   // false = simple mass-spring-board debug view
+const CHARACTER              = 'human'; // 'beaver', 'human', or 'debug'
 
 // --- Controls ---
-const PUMP_KEY = 'ArrowDown';          // crouch / compress spring
-const PULL_KEY = 'ArrowUp';            // extend / stretch spring
-const CONTROL_RESPONSE_RATE = 0.18;    // how fast target length tracks input (0-1, 1 = instant)
+const PUMP_KEY = 'ArrowUp';            // extend legs / push board down
+const PULL_KEY = 'ArrowDown';          // retract legs / lift board up
+const CONTROL_RESPONSE_RATE = 0.08;    // how fast target length tracks input (0-1, 1 = instant)
 
 // --- Debug ---
 const DEBUG_FORCE_SCALE  = 300;         // px per unit force in the force bar gauges
 const DEBUG_BAR_MAX_W    = 80;          // max half-width of each force bar (px)
 const DEBUG_BAR_H        = 10;          // height of each force bar (px)
 const DEBUG_FLAT_TERRAIN = false;        // override terrain with a constant slope (no rollers)
-const DEBUG_TERRAIN_SLOPE = -0.2;        // slope used when DEBUG_FLAT_TERRAIN is on
+const DEBUG_TERRAIN_SLOPE = 0.2;        // slope used when DEBUG_FLAT_TERRAIN is on
 
 // --- Initial State ---
 const INIT_X     = 200;     // starting screen-space x position (px)
@@ -159,6 +161,18 @@ const terrain = {
         );
     },
 
+    // Curvature: rate of slope change per unit distance.
+    // Positive = convex (crest), negative = concave (valley).
+    getCurvatureAt(screenX) {
+        const dx = 2;
+        const wx = screenX + this.worldOffset;
+        const yL = this.heightAtWorld(wx - dx);
+        const yC = this.heightAtWorld(wx);
+        const yR = this.heightAtWorld(wx + dx);
+        // Second derivative of height (positive = curving downward in screen coords = convex crest)
+        return (yR - 2 * yC + yL) / (dx * dx);
+    },
+
     draw() {
         ctx.beginPath();
         let first = true;
@@ -217,21 +231,29 @@ function updatePhysics(dt) {
     character.riderY += character.riderVelY;
 
     // --- 4. Board dynamics ---
-    // Total downward force on board = spring reaction (Newton 3rd) + board weight
-    // Spring reaction on board: -springF (pushes board down when spring compressed)
-    const boardForceDown = -springF + BOARD_MASS * GRAVITY;
+    // Ground reaction force model:
+    //   Base: full system weight (rider + board) always transmitted to ground.
+    //   Pump term: proportional to rate of spring length change (extensionRate).
+    //     - Extension (rider pushing away from board): extensionRate > 0 → more force into slope
+    //     - Contraction (rider pulling toward board): extensionRate < 0 → less force into slope
+    //   This captures the rider's d²y/dt² from both active body movement and terrain-following.
+    const boardForceDown = (RIDER_MASS + BOARD_MASS) * GRAVITY + PUMP_GAIN * extensionRate;
 
     if (!character.airborne) {
         const slope = terrain.getSlopeAt(character.x);
         const sinS = Math.sin(slope), cosS = Math.cos(slope);
+        const curvature = terrain.getCurvatureAt(character.x);
 
         // Decompose vertical board force into terrain tangent and normal
-        // Tangential (along slope): boardForceDown * sinS
-        //   - positive on downhill (sinS > 0) = forward acceleration
-        // Normal (into ground): boardForceDown * cosS
-        //   - positive = pressing into ground = contact maintained
         const fTangential = boardForceDown * sinS;
-        const N = boardForceDown * cosS;
+
+        // Normal force: weight component into slope minus centripetal term.
+        // On a convex crest (curvature > 0 in screen-down coords), the
+        // rider needs centripetal acceleration to follow the curve;
+        // if speed is too high, N goes negative → liftoff.
+        const totalMass = RIDER_MASS + BOARD_MASS;
+        const speed2 = character.velX * character.velX / Math.max(cosS * cosS, 0.0001);
+        const N = boardForceDown * cosS - totalMass * speed2 * curvature;
 
         if (N < 0) {
             // --- Liftoff! Normal force went negative ---
@@ -241,19 +263,23 @@ function updatePhysics(dt) {
             character.debugTangential = 0;
         } else {
             // Tangential acceleration (moves whole system: rider + board)
-            const totalMass = RIDER_MASS + BOARD_MASS;
             let speed = character.velX / Math.max(cosS, 0.01); // current speed along surface
             speed += fTangential / totalMass;
 
-            // Friction: drag proportional to speed² (with optional normal force scaling)
+            // Friction: surface drag proportional to speed² (with optional normal force scaling)
             const dragBase = FRICTION * speed * speed;
             const fric = FRICTION_NORMAL_PROP ? dragBase * N : dragBase;
             if (speed > 0) speed = Math.max(0, speed - fric);
             else           speed = Math.min(0, speed + fric);
 
+            // Air resistance (always opposes motion)
+            const airDrag = AIR_RESISTANCE * speed * speed;
+            if (speed > 0) speed = Math.max(0, speed - airDrag);
+            else           speed = Math.min(0, speed + airDrag);
+
             // Store debug values (as horizontal accelerations)
             character.debugTangential = (fTangential / totalMass) * cosS;
-            character.debugFriction = fric * cosS;
+            character.debugFriction = (fric + airDrag) * cosS;
 
             // Convert surface speed back to horizontal velocity
             character.velX = speed * cosS;
@@ -263,11 +289,16 @@ function updatePhysics(dt) {
     }
 
     if (character.airborne) {
-        // Airborne: no horizontal forces, vertical spring + gravity on board
+        // Airborne: vertical spring + gravity on board, air resistance on horizontal
         character.boardVelY += (-springF) / BOARD_MASS + GRAVITY;
+
+        // Air resistance on horizontal velocity
+        const airDragX = AIR_RESISTANCE * character.velX * Math.abs(character.velX);
+        character.velX -= airDragX;
+
         character.x += character.velX;
         character.boardY += character.boardVelY;
-        character.debugFriction = 0;
+        character.debugFriction = airDragX;
         character.debugTangential = 0;
 
         // Check for landing
@@ -402,6 +433,194 @@ function drawSimple(x, boardY, riderY, springLen, boardAngle, isPumping, isPulli
     ctx.strokeStyle = '#333';
     ctx.lineWidth = 2;
     ctx.stroke();
+}
+
+// ============================================================
+//  HUMAN CHARACTER RENDERING (side profile, facing right)
+// ============================================================
+
+function drawHuman(x, boardY, riderY, springLen, boardAngle, isPumping, isPulling) {
+    const t = (springLen - MIN_LENGTH) / (MAX_LENGTH - MIN_LENGTH);
+    const tc = Math.max(0, Math.min(1, t));
+
+    const totalSpan = boardY - riderY;
+    const headSpace  = 16;                 // head always same size
+    const torsoHeight = Math.max(10, 18 + tc * 6); // torso: mostly fixed, slight stretch (18-24px)
+    const legHeight  = Math.max(6, totalSpan - torsoHeight - headSpace); // legs absorb the rest
+
+    // Foot positions spread along the board, following board rotation
+    const footSpread = 14;                 // half-distance between feet along board
+    const cosB = Math.cos(boardAngle), sinB = Math.sin(boardAngle);
+    const boardSurfaceOff = -5;            // feet sit slightly above board center
+
+    const backFootX  = x - footSpread * cosB - boardSurfaceOff * sinB;
+    const backFootY  = boardY - footSpread * sinB + boardSurfaceOff * cosB;
+    const frontFootX = x + footSpread * cosB - boardSurfaceOff * sinB;
+    const frontFootY = boardY + footSpread * sinB + boardSurfaceOff * cosB;
+
+    const hipY      = Math.min(backFootY, frontFootY) - legHeight;
+    const shoulderY = hipY - torsoHeight;
+    const headY     = shoulderY - headSpace + 6;
+    const lean      = (1 - tc) * 30;       // lean forward when crouched
+
+    // --- Snowboard ---
+    ctx.save();
+    ctx.translate(x, boardY);
+    ctx.rotate(boardAngle);
+    ctx.fillStyle = '#2266aa';
+    ctx.beginPath();
+    ctx.moveTo(-28, 0);
+    ctx.quadraticCurveTo(-32, -4, -26, -4);
+    ctx.lineTo(26, -4);
+    ctx.quadraticCurveTo(32, -4, 30, 0);
+    ctx.lineTo(-28, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#1a4d80';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.restore();
+
+    // --- Back leg (behind body) ---
+    const hipX = x - lean * 0.4;
+    const kneeBackX = (backFootX + hipX) / 2 - lean * 0.2 + (1 - tc) * 6;
+    const kneeBackY = (backFootY + hipY) / 2 + (1 - tc) * 6;
+    ctx.strokeStyle = '#1a3a5c';
+    ctx.lineWidth = 7;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(backFootX, backFootY);
+    ctx.quadraticCurveTo(kneeBackX, kneeBackY, hipX - 2, hipY);
+    ctx.stroke();
+
+    // Boot (back)
+    ctx.save();
+    ctx.translate(backFootX, backFootY);
+    ctx.rotate(boardAngle);
+    ctx.fillStyle = '#222';
+    ctx.beginPath();
+    ctx.ellipse(0, 1, 6, 3.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // --- Back arm (behind body) ---
+    const torsoCX = x - lean * 0.35;
+    const backArmStartX = torsoCX - 5;
+    const backArmStartY = shoulderY + 5;
+    const backHandX = backArmStartX - 4 - (1 - tc) * 3;
+    const backHandY = backArmStartY + 6 + (1 - tc) * 10;
+
+    ctx.strokeStyle = '#b71c1c';
+    ctx.lineWidth = 4;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(backArmStartX, backArmStartY);
+    ctx.quadraticCurveTo(backArmStartX - 8, backArmStartY - 2, backHandX, backHandY);
+    ctx.stroke();
+
+    // Back glove
+    ctx.fillStyle = '#222';
+    ctx.beginPath();
+    ctx.arc(backHandX, backHandY, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // --- Torso ---
+    const torsoCY = (hipY + shoulderY) / 2;
+    const torsoH = Math.max(8, (hipY - shoulderY) / 2);
+    const torsoW = 3 + (1 - tc) * 4;
+    const torsoTilt = -(1 - tc) * 0.35;
+
+    ctx.save();
+    ctx.translate(torsoCX, torsoCY);
+    ctx.rotate(torsoTilt);
+    ctx.scale(torsoW / torsoH, 1);
+    ctx.beginPath();
+    ctx.arc(0, 0, torsoH, 0, Math.PI * 2);
+    ctx.restore();
+    ctx.fillStyle = '#d63031';
+    ctx.fill();
+    ctx.strokeStyle = '#b71c1c';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // --- Front leg ---
+    const kneeFrontX = (frontFootX + hipX) / 2 + (1 - tc) * 4 - lean * 0.15;
+    const kneeFrontY = (frontFootY + hipY) / 2 + (1 - tc) * 5;
+    ctx.strokeStyle = '#2d5986';
+    ctx.lineWidth = 6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(frontFootX, frontFootY);
+    ctx.quadraticCurveTo(kneeFrontX, kneeFrontY, torsoCX + 2, hipY);
+    ctx.stroke();
+
+    // Boot (front)
+    ctx.save();
+    ctx.translate(frontFootX, frontFootY);
+    ctx.rotate(boardAngle);
+    ctx.fillStyle = '#222';
+    ctx.beginPath();
+    ctx.ellipse(0, 1, 5, 3, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // --- Front arm ---
+    const frontArmStartX = torsoCX + 6;
+    const frontArmStartY = shoulderY + 5;
+    const frontHandX = frontArmStartX + 6 + (1 - tc) * 5;
+    const frontHandY = frontArmStartY + 6 + (1 - tc) * 10;
+
+    ctx.strokeStyle = '#d63031';
+    ctx.lineWidth = 4;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(frontArmStartX, frontArmStartY);
+    ctx.quadraticCurveTo(frontArmStartX + 10, frontArmStartY - 3, frontHandX, frontHandY);
+    ctx.stroke();
+
+    // Front glove
+    ctx.fillStyle = '#222';
+    ctx.beginPath();
+    ctx.arc(frontHandX, frontHandY, 3, 0, Math.PI * 2);
+    ctx.fill();
+
+    // --- Head ---
+    const headX = x + -5- lean * 0.2;
+    const headR = 9;
+
+    // Helmet
+    ctx.beginPath();
+    ctx.save();
+    ctx.translate(headX, headY);
+    ctx.scale(1.05, 1);
+    ctx.arc(0, 0, headR, 0, Math.PI * 2);
+    ctx.restore();
+    ctx.fillStyle = '#f5f5f5';
+    ctx.fill();
+    ctx.strokeStyle = '#bbb';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Goggles
+    ctx.fillStyle = '#ff9800';
+    ctx.beginPath();
+    ctx.ellipse(headX + 5, headY - 1, 6, 3.5, 0.05, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#333';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Goggle lens shine
+    ctx.fillStyle = 'rgba(255,255,255,0.4)';
+    ctx.beginPath();
+    ctx.ellipse(headX + 4, headY - 2, 3, 1.5, 0.1, 0, Math.PI * 2);
+    ctx.fill();
+
+    // // Neck gaiter / scarf hint
+    // ctx.fillStyle = '#1565c0';
+    // ctx.beginPath();
+    // ctx.ellipse(headX, headY + headR - 1, 6, 3, 0, 0, Math.PI);
+    // ctx.fill();
 }
 
 // ============================================================
@@ -689,7 +908,8 @@ function draw() {
     }
 
     // Draw character
-    const drawFn = DRAW_BEAVER ? drawBeaver : drawSimple;
+    const drawFn = CHARACTER === 'beaver' ? drawBeaver :
+                   CHARACTER === 'human'  ? drawHuman  : drawSimple;
     drawFn(
         character.x, character.boardY, character.riderY,
         character.springLength, character.boardAngle,
@@ -856,12 +1076,12 @@ function bindButton(id, onPress, onRelease) {
 }
 
 bindButton('btn-pull',
-    () => { character.isPulling = true;  character.isPumping = false; },
-    () => { character.isPulling = false; }
-);
-bindButton('btn-pump',
     () => { character.isPumping = true;  character.isPulling = false; },
     () => { character.isPumping = false; }
+);
+bindButton('btn-pump',
+    () => { character.isPulling = true;  character.isPumping = false; },
+    () => { character.isPulling = false; }
 );
 
 // Event listeners
