@@ -8,94 +8,170 @@ const ctx = canvas.getContext('2d');
 canvas.width = 800;
 canvas.height = 600;
 
-// Physics constants
-const GRAVITY = 0.5;
-const SPRING_CONSTANT = 0.15;
-const DAMPING = 0.92;
-const REST_LENGTH = 50;
-const MIN_LENGTH = 25;
-const MAX_LENGTH = 80;
+// ============================================================
+//  TUNABLE PARAMETERS
+// ============================================================
 
-// Game state
+// --- Physics ---
+const GRAVITY       = 0.5;
+const FRICTION       = 0.001;  // drag coefficient (force ∝ v²)
+const FRICTION_NORMAL_PROP = false; // if true, drag also scales with normal force
+
+// --- Character ---
+const RIDER_MASS     = 1.0;    // upper body mass
+const BOARD_MASS     = 0.5;    // lower body + board mass
+const SPRING_K       = 0.55;   // spring stiffness
+const SPRING_DAMP    = 0.30;   // spring velocity damping
+const REST_LENGTH    = 50;     // neutral leg length (px)
+const MIN_LENGTH     = 25;     // crouched (px)
+const MAX_LENGTH     = 80;     // extended (px)
+
+// --- Terrain ---
+const TERRAIN_SEED           = 233;  // change for a different run
+const TERRAIN_START_Y        = 300;    // ground height at worldX = 0
+const TERRAIN_MEAN_SLOPE     = 0.2;   // downhill gradient (px drop per px horizontal)
+const TERRAIN_ROLLER_HEIGHT  = 30;     // primary roller amplitude (px) – ~rest length
+const TERRAIN_ROLLER_LENGTH  = 150;    // primary roller wavelength (px) – ~3× height
+const TERRAIN_DETAIL         = 0.0;    // secondary detail amplitude relative to primary (0-1)
+const TERRAIN_STEP           = 10;      // drawing sample interval (px)
+
+// --- Camera ---
+const CAMERA_TARGET_Y        = 300;    // where on screen the mean ground level should sit (px from top)
+const CAMERA_LOOKAHEAD       = 0.30;   // how far ahead of centre the camera leads (0 = centred, 0.5 = right edge)
+const BOARD_MAX_ANGULAR_RATE = 0.02;   // max board rotation speed (radians/frame)
+const DRAW_BEAVER            = true;   // false = simple mass-spring-board debug view
+
+// --- Controls ---
+const PUMP_KEY = 'ArrowDown';          // crouch / compress spring
+const PULL_KEY = 'ArrowUp';            // extend / stretch spring
+const CONTROL_RESPONSE_RATE = 0.18;    // how fast target length tracks input (0-1, 1 = instant)
+
+// --- Debug ---
+const DEBUG_FORCE_SCALE  = 300;         // px per unit force in the force bar gauges
+const DEBUG_BAR_MAX_W    = 80;          // max half-width of each force bar (px)
+const DEBUG_BAR_H        = 10;          // height of each force bar (px)
+const DEBUG_FLAT_TERRAIN = false;        // override terrain with a constant slope (no rollers)
+const DEBUG_TERRAIN_SLOPE = -0.2;        // slope used when DEBUG_FLAT_TERRAIN is on
+
+// --- Initial State ---
+const INIT_X     = 200;     // starting screen-space x position (px)
+const INIT_VEL_X = 20;       // starting horizontal speed (px/frame)
+const INIT_WORLD_X = 0;     // world x at start (determines starting terrain position)
+
+// ============================================================
+//  SEEDED NOISE UTILITIES
+// ============================================================
+
+// Integer hash → [0, 1)  (deterministic for same i + seed)
+function seedHash(i, seed) {
+    let n = ((i + seed) * 374761393) | 0;
+    n = (((n >> 16) ^ n) * 668265263) | 0;
+    n = ((n >> 16) ^ n);
+    return (n & 0x7fffffff) / 0x7fffffff;
+}
+
+// Smooth 1-D value noise with cosine interpolation
+function valueNoise(x, seed, wavelength) {
+    const xf = x / wavelength;
+    const i  = Math.floor(xf);
+    const t  = xf - i;
+    const s  = (1 - Math.cos(t * Math.PI)) * 0.5;   // cosine ease
+    return seedHash(i, seed) * (1 - s) + seedHash(i + 1, seed) * s;
+}
+
+// ============================================================
+//  GAME STATE
+// ============================================================
+
 const game = {
     running: true,
     time: 0
 };
 
-// Character - mass on spring model
+// ============================================================
+//  CHARACTER
+// ============================================================
+
 const character = {
-    // Board position (contact point with ground)
-    boardX: 200,
-    boardY: 400,
-    boardVelX: 2,
+    x: INIT_X,            // screen-space x (camera keeps this near 40%)
+    velX: INIT_VEL_X,
+
+    boardY: 0,            // set at init
     boardVelY: 0,
-    
-    // Mass position (rider's center of mass, relative to board)
-    massOffsetX: 0,
-    massOffsetY: -REST_LENGTH,
-    massVelX: 0,
-    massVelY: 0,
-    
-    // Spring state
+
+    riderY: 0,            // set at init
+    riderVelY: 0,
+
     springLength: REST_LENGTH,
     targetLength: REST_LENGTH,
-    
-    // Control state
+
+    airborne: false,
+    boardAngle: 0,        // current visual board angle (smoothed)
+
     isPumping: false,
-    isPulling: false
+    isPulling: false,
+
+    // Debug: tracked forces for visualization
+    debugFriction: 0,
+    debugTangential: 0
 };
 
-// Simple terrain (will be procedurally generated later)
+// ============================================================
+//  TERRAIN  (pure-function based, no stored point array)
+// ============================================================
+
 const terrain = {
-    points: [],
-    
-    generate() {
-        this.points = [];
-        let x = 0;
-        let y = 400;
-        
-        while (x < canvas.width + 200) {
-            this.points.push({ x, y });
-            x += 20;
-            // Simple rolling hills
-            y = 400 + Math.sin(x * 0.01) * 50 + Math.sin(x * 0.03) * 30;
+    worldOffset: INIT_WORLD_X,  // camera scroll X: worldX = screenX + worldOffset
+    worldOffsetY: 0,            // camera scroll Y: worldY = screenY + worldOffsetY
+
+    // Core height function — deterministic for any world x-coordinate
+    heightAtWorld(wx) {
+        if (DEBUG_FLAT_TERRAIN) {
+            return TERRAIN_START_Y + wx * DEBUG_TERRAIN_SLOPE;
         }
+
+        // Mean downhill slope
+        const base = TERRAIN_START_Y + wx * TERRAIN_MEAN_SLOPE;
+
+        // Primary rollers
+        const n1 = valueNoise(wx, TERRAIN_SEED, TERRAIN_ROLLER_LENGTH);
+        // Secondary detail (shorter wavelength)
+        const n2 = valueNoise(wx, TERRAIN_SEED + 9973, TERRAIN_ROLLER_LENGTH * 0.38);
+
+        const undulation = (n1 - 0.5) * 2 * TERRAIN_ROLLER_HEIGHT
+                         + (n2 - 0.5) * 2 * TERRAIN_ROLLER_HEIGHT * TERRAIN_DETAIL;
+
+        return base + undulation;
     },
-    
-    getHeightAt(x) {
-        // Find segment containing x
-        for (let i = 0; i < this.points.length - 1; i++) {
-            const p1 = this.points[i];
-            const p2 = this.points[i + 1];
-            
-            if (x >= p1.x && x < p2.x) {
-                // Linear interpolation
-                const t = (x - p1.x) / (p2.x - p1.x);
-                return p1.y + t * (p2.y - p1.y);
-            }
-        }
-        return 400;
+
+    // Screen-space helpers (used by physics & rendering)
+    // Physics uses these — returns screen-space Y
+    getHeightAt(screenX) {
+        return this.heightAtWorld(screenX + this.worldOffset) - this.worldOffsetY;
     },
-    
-    getSlopeAt(x) {
+
+    getSlopeAt(screenX) {
         const dx = 1;
-        const y1 = this.getHeightAt(x - dx);
-        const y2 = this.getHeightAt(x + dx);
-        return Math.atan2(y2 - y1, 2 * dx);
+        const wx = screenX + this.worldOffset;
+        return Math.atan2(
+            this.heightAtWorld(wx + dx) - this.heightAtWorld(wx - dx),
+            2 * dx
+        );
     },
-    
+
     draw() {
         ctx.beginPath();
-        ctx.moveTo(this.points[0].x, this.points[0].y);
-        
-        for (let i = 1; i < this.points.length; i++) {
-            ctx.lineTo(this.points[i].x, this.points[i].y);
+        let first = true;
+        for (let sx = -TERRAIN_STEP; sx <= canvas.width + TERRAIN_STEP; sx += TERRAIN_STEP) {
+            const y = this.getHeightAt(sx);
+            if (first) { ctx.moveTo(sx, y); first = false; }
+            else ctx.lineTo(sx, y);
         }
-        
-        ctx.lineTo(this.points[this.points.length - 1].x, canvas.height);
-        ctx.lineTo(this.points[0].x, canvas.height);
+        // Close along canvas bottom
+        ctx.lineTo(canvas.width + TERRAIN_STEP, canvas.height + 10);
+        ctx.lineTo(-TERRAIN_STEP, canvas.height + 10);
         ctx.closePath();
-        
+
         ctx.fillStyle = '#fff';
         ctx.fill();
         ctx.strokeStyle = '#ccc';
@@ -106,104 +182,490 @@ const terrain = {
 
 // Physics update
 function updatePhysics(dt) {
-    // Handle pump/pull controls
-    if (character.isPumping) {
-        character.targetLength = MIN_LENGTH;
-    } else if (character.isPulling) {
-        character.targetLength = MAX_LENGTH;
+    // --- 1. Target spring length from controls (smoothed) ---
+    let desiredLength = REST_LENGTH;
+    if (character.isPumping) desiredLength = MIN_LENGTH;
+    else if (character.isPulling) desiredLength = MAX_LENGTH;
+
+    // Smoothly ramp toward desired length
+    character.targetLength += (desiredLength - character.targetLength) * CONTROL_RESPONSE_RATE;
+
+    // --- 2. Vertical spring force ---
+    // Spring length = vertical distance, rider always above board
+    const springLen = character.boardY - character.riderY;
+    const extension = springLen - character.targetLength;
+
+    // Board's effective vertical velocity (from terrain-following or free flight)
+    let effBoardVelY;
+    if (!character.airborne) {
+        const slope = terrain.getSlopeAt(character.x);
+        effBoardVelY = character.velX * Math.sin(slope) / Math.max(Math.cos(slope), 0.01);
     } else {
-        character.targetLength = REST_LENGTH;
+        effBoardVelY = character.boardVelY;
     }
-    
-    // Spring force on mass
-    const currentLength = Math.sqrt(
-        character.massOffsetX ** 2 + character.massOffsetY ** 2
-    );
-    
-    const springForce = SPRING_CONSTANT * (character.targetLength - currentLength);
-    
-    // Normalized direction from board to mass
-    const dirX = character.massOffsetX / currentLength;
-    const dirY = character.massOffsetY / currentLength;
-    
-    // Apply spring force to mass velocity
-    character.massVelX += springForce * dirX;
-    character.massVelY += springForce * dirY;
-    
-    // Apply gravity to mass
-    character.massVelY += GRAVITY;
-    
-    // Damping
-    character.massVelX *= DAMPING;
-    character.massVelY *= DAMPING;
-    
-    // Update mass position
-    character.massOffsetX += character.massVelX;
-    character.massOffsetY += character.massVelY;
-    
-    // Constrain spring length
-    const newLength = Math.sqrt(
-        character.massOffsetX ** 2 + character.massOffsetY ** 2
-    );
-    
-    if (newLength > MAX_LENGTH) {
-        character.massOffsetX = (character.massOffsetX / newLength) * MAX_LENGTH;
-        character.massOffsetY = (character.massOffsetY / newLength) * MAX_LENGTH;
-    } else if (newLength < MIN_LENGTH) {
-        character.massOffsetX = (character.massOffsetX / newLength) * MIN_LENGTH;
-        character.massOffsetY = (character.massOffsetY / newLength) * MIN_LENGTH;
-    }
-    
-    // Get terrain info at board position
-    const slope = terrain.getSlopeAt(character.boardX);
-    const groundY = terrain.getHeightAt(character.boardX);
-    
-    // Gravity component along slope accelerates board
-    const slopeAccel = GRAVITY * Math.sin(slope);
-    character.boardVelX += slopeAccel * 0.5;
-    
-    // Reaction force from spring affects board (Newton's 3rd law)
-    // When pumping (compressing spring), push into ground
-    // When pulling (extending spring), lift from ground
-    const reactionForce = -springForce;
-    
-    // Normal force affects friction and ability to accelerate
-    // Pumping at bottom of dip = more grip = more speed
-    // Pulling at top of crest = less weight = maintain speed
-    const normalForce = 1 + reactionForce * 0.1;
-    
-    // Friction (minimal on snow)
-    character.boardVelX *= 0.998;
-    
-    // Update board position
-    character.boardX += character.boardVelX;
-    character.boardY = groundY;
-    
-    // Scroll terrain if board goes past midpoint
-    if (character.boardX > canvas.width * 0.4) {
-        const shift = character.boardX - canvas.width * 0.4;
-        character.boardX = canvas.width * 0.4;
-        
-        // Shift terrain points
-        for (const point of terrain.points) {
-            point.x -= shift;
-        }
-        
-        // Remove points that went off screen and add new ones
-        while (terrain.points.length > 0 && terrain.points[0].x < -50) {
-            terrain.points.shift();
-        }
-        
-        while (terrain.points[terrain.points.length - 1].x < canvas.width + 200) {
-            const lastPoint = terrain.points[terrain.points.length - 1];
-            const newX = lastPoint.x + 20;
-            const newY = 400 + Math.sin(newX * 0.01 + game.time * 0.001) * 50 + 
-                        Math.sin(newX * 0.03) * 30;
-            terrain.points.push({ x: newX, y: newY });
+
+    // Spring extension rate (positive = spring getting longer)
+    const extensionRate = effBoardVelY - character.riderVelY;
+
+    // Spring force magnitude (positive = spring stretched beyond target, wants to contract)
+    const springF = SPRING_K * extension + SPRING_DAMP * extensionRate;
+
+    // --- 3. Update rider vertical dynamics ---
+    // Force on rider from spring: +springF pulls rider down when spring stretched
+    // Plus gravity
+    character.riderVelY += springF / RIDER_MASS + GRAVITY;
+    character.riderY += character.riderVelY;
+
+    // --- 4. Board dynamics ---
+    // Total downward force on board = spring reaction (Newton 3rd) + board weight
+    // Spring reaction on board: -springF (pushes board down when spring compressed)
+    const boardForceDown = -springF + BOARD_MASS * GRAVITY;
+
+    if (!character.airborne) {
+        const slope = terrain.getSlopeAt(character.x);
+        const sinS = Math.sin(slope), cosS = Math.cos(slope);
+
+        // Decompose vertical board force into terrain tangent and normal
+        // Tangential (along slope): boardForceDown * sinS
+        //   - positive on downhill (sinS > 0) = forward acceleration
+        // Normal (into ground): boardForceDown * cosS
+        //   - positive = pressing into ground = contact maintained
+        const fTangential = boardForceDown * sinS;
+        const N = boardForceDown * cosS;
+
+        if (N < 0) {
+            // --- Liftoff! Normal force went negative ---
+            character.airborne = true;
+            character.boardVelY = character.velX * sinS / Math.max(cosS, 0.01);
+            character.debugFriction = 0;
+            character.debugTangential = 0;
+        } else {
+            // Tangential acceleration (moves whole system: rider + board)
+            const totalMass = RIDER_MASS + BOARD_MASS;
+            let speed = character.velX / Math.max(cosS, 0.01); // current speed along surface
+            speed += fTangential / totalMass;
+
+            // Friction: drag proportional to speed² (with optional normal force scaling)
+            const dragBase = FRICTION * speed * speed;
+            const fric = FRICTION_NORMAL_PROP ? dragBase * N : dragBase;
+            if (speed > 0) speed = Math.max(0, speed - fric);
+            else           speed = Math.min(0, speed + fric);
+
+            // Store debug values (as horizontal accelerations)
+            character.debugTangential = (fTangential / totalMass) * cosS;
+            character.debugFriction = fric * cosS;
+
+            // Convert surface speed back to horizontal velocity
+            character.velX = speed * cosS;
+            character.x += character.velX;
+            character.boardY = terrain.getHeightAt(character.x);
         }
     }
-    
-    character.springLength = newLength;
+
+    if (character.airborne) {
+        // Airborne: no horizontal forces, vertical spring + gravity on board
+        character.boardVelY += (-springF) / BOARD_MASS + GRAVITY;
+        character.x += character.velX;
+        character.boardY += character.boardVelY;
+        character.debugFriction = 0;
+        character.debugTangential = 0;
+
+        // Check for landing
+        const groundY = terrain.getHeightAt(character.x);
+        if (character.boardY >= groundY) {
+            character.boardY = groundY;
+            character.airborne = false;
+
+            // Project velocity onto terrain surface
+            const slope = terrain.getSlopeAt(character.x);
+            const cosS = Math.cos(slope), sinS = Math.sin(slope);
+            const speed = character.velX * cosS + character.boardVelY * sinS;
+            character.velX = speed * cosS;
+            character.boardVelY = 0;
+        }
+    }
+
+    // --- 5. Clamp spring length with momentum conservation ---
+    let currentLen = character.boardY - character.riderY;
+
+    if (currentLen < MIN_LENGTH || currentLen > MAX_LENGTH) {
+        const clampedLen = Math.max(MIN_LENGTH, Math.min(MAX_LENGTH, currentLen));
+
+        if (character.airborne) {
+            // AIRBORNE: conserve center-of-mass position and momentum
+            const totalM = RIDER_MASS + BOARD_MASS;
+            const comY = (RIDER_MASS * character.riderY + BOARD_MASS * character.boardY) / totalM;
+            const comVelY = (RIDER_MASS * character.riderVelY + BOARD_MASS * character.boardVelY) / totalM;
+
+            // Reposition both masses to preserve COM while enforcing clampedLen
+            // boardY - riderY = clampedLen, and M_r*riderY + M_b*boardY = COM
+            character.boardY = comY + (RIDER_MASS / totalM) * clampedLen;
+            character.riderY = character.boardY - clampedLen;
+
+            // If relative velocity is still compressing/stretching past the limit,
+            // equalize velocities (perfectly inelastic at the stop)
+            const relVelY = character.boardVelY - character.riderVelY;
+            if ((currentLen < MIN_LENGTH && relVelY < 0) ||
+                (currentLen > MAX_LENGTH && relVelY > 0)) {
+                character.riderVelY = comVelY;
+                character.boardVelY = comVelY;
+            }
+
+            // Check if repositioning pushed board into terrain (landing)
+            const groundY = terrain.getHeightAt(character.x);
+            if (character.boardY >= groundY) {
+                character.boardY = groundY;
+                character.riderY = character.boardY - clampedLen;
+                character.airborne = false;
+                const slope = terrain.getSlopeAt(character.x);
+                const cosS = Math.cos(slope), sinS = Math.sin(slope);
+                const speed = character.velX * cosS + character.boardVelY * sinS;
+                character.velX = speed * cosS;
+                character.boardVelY = 0;
+            }
+        } else {
+            // GROUNDED: board is fixed to terrain, only adjust rider
+            character.riderY = character.boardY - clampedLen;
+
+            // Use current (post-update) board vertical velocity from terrain-following
+            const slope = terrain.getSlopeAt(character.x);
+            const currentBoardVelY = character.velX * Math.sin(slope) / Math.max(Math.cos(slope), 0.01);
+
+            const relVelY = currentBoardVelY - character.riderVelY;
+            if ((currentLen < MIN_LENGTH && relVelY < 0) ||
+                (currentLen > MAX_LENGTH && relVelY > 0)) {
+                character.riderVelY = currentBoardVelY;
+            }
+        }
+    }
+
+    character.springLength = character.boardY - character.riderY;
+
+    // --- 6. Scroll terrain to keep character on screen (both directions) ---
+    const targetScreenX = canvas.width * (0.5 - CAMERA_LOOKAHEAD);
+    const shiftX = character.x - targetScreenX;
+    if (Math.abs(shiftX) > 0.5) {
+        character.x -= shiftX;
+        terrain.worldOffset += shiftX;
+    }
+
+    // Vertical camera: track mean slope height at rider's world-X position
+    const worldX = character.x + terrain.worldOffset;
+    const activeSlope = DEBUG_FLAT_TERRAIN ? DEBUG_TERRAIN_SLOPE : TERRAIN_MEAN_SLOPE;
+    const meanGroundY = TERRAIN_START_Y + worldX * activeSlope;
+    const targetOffsetY = meanGroundY - CAMERA_TARGET_Y;
+    // Smooth follow so it doesn't jitter with undulations
+    const prevOffsetY = terrain.worldOffsetY;
+    terrain.worldOffsetY += (targetOffsetY - terrain.worldOffsetY) * 0.05;
+
+    // Apply the Y-camera delta to all screen-space Y positions
+    // getHeightAt subtracts worldOffsetY, so terrain shifts automatically.
+    // But character positions are stored in screen-space and must be adjusted.
+    const deltaY = terrain.worldOffsetY - prevOffsetY;
+    character.riderY  -= deltaY;
+    character.boardY  -= deltaY;
+    // Velocities stay the same — they're relative to screen which is moving smoothly
+
+    // Re-snap grounded board to terrain surface (avoids drift from float rounding)
+    if (!character.airborne) {
+        character.boardY = terrain.getHeightAt(character.x);
+    }
+}
+
+// ============================================================
+//  SIMPLE DEBUG VISUALIZATION
+// ============================================================
+
+function drawSimple(x, boardY, riderY, springLen, boardAngle, isPumping, isPulling) {
+    // Spring line
+    ctx.beginPath();
+    ctx.moveTo(x, boardY);
+    ctx.lineTo(x, riderY);
+    ctx.strokeStyle = '#666';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    // Board
+    ctx.save();
+    ctx.translate(x, boardY);
+    ctx.rotate(boardAngle);
+    ctx.fillStyle = '#2d5a27';
+    ctx.fillRect(-25, -3, 50, 6);
+    ctx.restore();
+
+    // Rider mass
+    ctx.beginPath();
+    ctx.arc(x, riderY, 15, 0, Math.PI * 2);
+    ctx.fillStyle = isPumping ? '#ff6b6b' :
+                    isPulling ? '#4ecdc4' : '#ffd93d';
+    ctx.fill();
+    ctx.strokeStyle = '#333';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+}
+
+// ============================================================
+//  BEAVER CHARACTER RENDERING (side profile, facing right)
+// ============================================================
+
+function drawBeaver(x, boardY, riderY, springLen, boardAngle, isPumping, isPulling) {
+    const t = (springLen - MIN_LENGTH) / (MAX_LENGTH - MIN_LENGTH); // 0 = crouched, 1 = extended
+    const tc = Math.max(0, Math.min(1, t));
+
+    // Distribute the spring distance: legs & tail get a fixed share,
+    // the body (torso) absorbs most of the stretch/compression.
+    const totalSpan = boardY - riderY;       // full distance from board to head
+    const legHeight  = 10 + tc * 10;         // legs: collapse more when crouched (10-20px)
+    const tailGap    = 5 + tc * 7;           // tail connector: tighter when crouched (5-12px)
+    const headSpace  = 4 + tc * 12;          // head above shoulder — nearly flush when crouching (4-16px)
+    const bodySpan   = Math.max(6, totalSpan - legHeight - tailGap - headSpace); // body gets the rest
+
+    // Derive key Y positions from bottom up
+    const footY      = boardY - 5;           // feet just above the tail-board
+    const hipY       = footY - legHeight;    // top of legs / bottom of torso
+    const shoulderY  = hipY - bodySpan;      // top of torso
+    const headY      = shoulderY - headSpace + 10; // head center
+    const bodyLean   = (1 - tc) * 14;        // lean forward when crouching
+
+    // --- Tail-board (flat beaver tail used as snowboard) ---
+    ctx.save();
+    ctx.translate(x, boardY);
+    ctx.rotate(boardAngle);
+
+    const tailLen = 50;
+    const tailLenRear= 30; // how much tail extends behind the foot position
+    const tailThick = 6;
+
+    // // Tail shadow
+    // ctx.fillStyle = 'rgba(0,0,0,0.1)';
+    // ctx.beginPath();
+    // ctx.ellipse(0, 3, tailLen / 2, 3, 0, 0, Math.PI * 2);
+    // ctx.fill();
+
+    // Flat tail shape
+
+    ctx.fillStyle = '#5C3A1E';
+    ctx.beginPath();
+    ctx.moveTo(-tailLenRear / 2, 0);
+    ctx.quadraticCurveTo(-tailLenRear / 2 - 3, -tailThick / 2, -tailLenRear / 2 + 6, -tailThick / 2);
+    ctx.lineTo(tailLen / 2 - 4, -tailThick / 2);
+    ctx.quadraticCurveTo(tailLen / 2, -tailThick / 2, tailLen / 2 + 2, 0);
+    ctx.quadraticCurveTo(tailLen / 2, tailThick / 2, tailLen / 2 - 4, tailThick / 2);
+    ctx.lineTo(-tailLenRear / 2 + 6, tailThick / 2);
+    ctx.quadraticCurveTo(-tailLenRear / 2 - 3, tailThick / 2, -tailLenRear / 2, 0);
+    ctx.closePath();
+    ctx.fill();
+
+    // // Scale texture on tail
+    // ctx.strokeStyle = '#4A2E17';
+    // ctx.lineWidth = 0.5;
+    // for (let i = -tailLen / 2 + 8; i < tailLen / 2 - 2; i += 7) {
+    //     for (let j = -1; j <= 1; j += 2) {
+    //         ctx.beginPath();
+    //         ctx.moveTo(i, 0);
+    //         ctx.lineTo(i + 3, j * (tailThick / 2 - 1));
+    //         ctx.stroke();
+    //     }
+    // }
+
+    // Tail-to-body connection nub (where tail meets the rump)
+    // This is drawn in board-rotated space at the back end of the tail
+    // ctx.fillStyle = '#7B4F2A';
+    // ctx.beginPath();
+    // ctx.ellipse(-tailLen / 2 + 4, -tailThick / 2 - 1, 5, 3, 0, Math.PI, 0);
+    // ctx.fill();
+
+    ctx.restore();
+
+    // --- Tail connector: curved line from rump down to tail-board ---
+    const rumpX = x - 12 - bodyLean * 0.3;
+    const rumpY = hipY + -4;
+    // Tail attaches at back of the board (in world space, approximate)
+    const tailAttachX = x - tailLenRear / 2 * Math.cos(boardAngle);
+    const tailAttachY = boardY - tailLenRear / 2 * Math.sin(boardAngle) + 2;
+
+    ctx.strokeStyle = '#6B3F1F';
+    ctx.lineWidth = 6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(rumpX, rumpY);
+    ctx.quadraticCurveTo(rumpX - 6, (rumpY + tailAttachY) / 2 + 4,
+                         tailAttachX + 0, tailAttachY + -2);
+    ctx.stroke();
+
+    // // Thinner overlay for fur texture
+    // ctx.strokeStyle = '#7B4F2A';
+    // ctx.lineWidth = 3;
+    // ctx.beginPath();
+    // ctx.moveTo(rumpX, rumpY);
+    // ctx.quadraticCurveTo(rumpX - 4, (rumpY + tailAttachY) / 2 + 2,
+    //                      tailAttachX + 8, tailAttachY + 2);
+    // ctx.stroke();
+
+    // --- Back leg (profile: one visible, thicker) ---
+    const kneeBackX = x - 4 - bodyLean * 0.3 + (1 - tc) * 12;
+    const kneeBackY = (footY + hipY) / 2 + (1 - tc) * 8;
+
+    ctx.strokeStyle = '#6B3F1F';
+    ctx.lineWidth = 7;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x - 2, footY);          // foot on tail
+    ctx.quadraticCurveTo(kneeBackX, kneeBackY, rumpX + 6, hipY);
+    ctx.stroke();
+
+    // Foot (webbed!)
+    ctx.fillStyle = '#5C3A1E';
+    ctx.beginPath();
+    ctx.ellipse(x - 2, footY + 1, 6, 3, -0.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // --- Body (side-profile oval, tilts forward when crouching) ---
+    const bodyCX = x - bodyLean * 0.4;
+    const bodyCY = (hipY + shoulderY) / 2;
+    const bodyH = Math.max(14, (hipY - shoulderY) / 2);
+    const bodyW = 13 + (1 - tc) * 8;
+
+    // Body fur
+    ctx.save();
+    ctx.translate(bodyCX, bodyCY);
+    const bodyTilt = -(1 - tc) * 0.45; // tilt forward when crouching
+    ctx.rotate(bodyTilt);
+    ctx.scale(bodyW / bodyH, 1);
+    ctx.beginPath();
+    ctx.arc(0, 0, bodyH, 0, Math.PI * 2);
+    ctx.restore();
+    ctx.fillStyle = '#8B5E3C';
+    ctx.fill();
+    ctx.strokeStyle = '#6B3F1F';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Belly (lighter, facing right)
+    ctx.save();
+    ctx.translate(bodyCX + 3, bodyCY + 1);
+    ctx.rotate(bodyTilt);
+    ctx.scale(bodyW * 0.6 / bodyH, 1);
+    ctx.beginPath();
+    ctx.arc(0, 0, bodyH * 0.7, 0, Math.PI * 2);
+    ctx.restore();
+    ctx.fillStyle = '#BF9370';
+    ctx.fill();
+
+    // --- Front leg ---
+    const kneeFrontX = x + 6 + (1 - tc) * 8 - bodyLean * 0.2;
+    const kneeFrontY = (footY + hipY) / 2 + (1 - tc) * 6;
+
+    ctx.strokeStyle = '#6B3F1F';
+    ctx.lineWidth = 6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x + 4, footY);
+    ctx.quadraticCurveTo(kneeFrontX, kneeFrontY, bodyCX + 4, hipY - 2);
+    ctx.stroke();
+
+    // Front foot
+    ctx.fillStyle = '#5C3A1E';
+    ctx.beginPath();
+    ctx.ellipse(x + 4, footY + 1, 5, 5, 0.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // --- Arm (one visible in profile, in front) ---
+    const armX = bodyCX + 8;
+    const armY = shoulderY + 6;
+    const handX = armX + 6 + (1 - tc) * 4;
+    const handY = armY + 4 + (1 - tc) * 8;
+
+    ctx.strokeStyle = '#8B5E3C';
+    ctx.lineWidth = 4;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(armX, armY);
+    ctx.quadraticCurveTo(armX + 8, armY - 2, handX, handY);
+    ctx.stroke();
+
+    // Paw
+    ctx.fillStyle = '#5C3A1E';
+    ctx.beginPath();
+    ctx.arc(handX, handY, 3, 0, Math.PI * 2);
+    ctx.fill();
+
+    // --- Head (side profile, facing right) ---
+    const headX = x + 4 - bodyLean * 0.2;
+    const headR = 11;
+
+    // Head shape (slightly elongated forward)
+    ctx.beginPath();
+    ctx.save();
+    ctx.translate(headX, headY);
+    ctx.scale(1.15, 1);
+    ctx.arc(0, 0, headR, 0, Math.PI * 2);
+    ctx.restore();
+    ctx.fillStyle = '#8B5E3C';
+    ctx.fill();
+    ctx.strokeStyle = '#6B3F1F';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Cheek puff (facing right)
+    ctx.beginPath();
+    ctx.arc(headX + 6, headY + 4, 6, 0, Math.PI * 2);
+    ctx.fillStyle = '#A0714F';
+    ctx.fill();
+
+    // Muzzle
+    ctx.beginPath();
+    ctx.ellipse(headX + 12, headY + 2, 5, 4, 0, 0, Math.PI * 2);
+    ctx.fillStyle = '#9B6B4A';
+    ctx.fill();
+
+    // Eye (one visible in profile)
+    ctx.fillStyle = '#1a1a1a';
+    ctx.beginPath();
+    ctx.arc(headX + 5, headY - 3, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Eye shine
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    ctx.arc(headX + 5.8, headY - 3.8, 0.9, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Nose (at tip of muzzle)
+    ctx.beginPath();
+    ctx.arc(headX + 16, headY + 1, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#2D1A0E';
+    ctx.fill();
+
+    // Beaver teeth! (two big ones hanging from muzzle)
+    ctx.fillStyle = '#FFFDE8';
+    ctx.beginPath();
+    ctx.moveTo(headX + 11, headY + 5);
+    ctx.lineTo(headX + 13, headY + 5);
+    ctx.lineTo(headX + 12.5, headY + 11);
+    ctx.lineTo(headX + 11.5, headY + 11);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(headX + 13.5, headY + 5);
+    ctx.lineTo(headX + 15.5, headY + 5);
+    ctx.lineTo(headX + 15, headY + 10.5);
+    ctx.lineTo(headX + 14, headY + 10.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#C8B080';
+    ctx.lineWidth = 0.5;
+    ctx.stroke();
+
+    // Ear (one visible, at top-back of head)
+    ctx.beginPath();
+    ctx.arc(headX - 4, headY - 9, 4, 0, Math.PI * 2);
+    ctx.fillStyle = '#6B3F1F';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(headX - 4, headY - 9, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#D4A07A';
+    ctx.fill();
 }
 
 // Rendering
@@ -211,48 +673,127 @@ function draw() {
     // Clear canvas
     ctx.fillStyle = '#87CEEB';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    
+
     // Draw terrain
     terrain.draw();
-    
-    // Calculate absolute mass position
-    const massX = character.boardX + character.massOffsetX;
-    const massY = character.boardY + character.massOffsetY;
-    
-    // Draw spring (as line)
-    ctx.beginPath();
-    ctx.moveTo(character.boardX, character.boardY);
-    ctx.lineTo(massX, massY);
-    ctx.strokeStyle = '#666';
-    ctx.lineWidth = 3;
-    ctx.stroke();
-    
-    // Draw board
-    const slope = terrain.getSlopeAt(character.boardX);
-    ctx.save();
-    ctx.translate(character.boardX, character.boardY);
-    ctx.rotate(slope);
-    
-    ctx.fillStyle = '#2d5a27';
-    ctx.fillRect(-25, -3, 50, 6);
-    
-    ctx.restore();
-    
-    // Draw mass (rider)
-    ctx.beginPath();
-    ctx.arc(massX, massY, 15, 0, Math.PI * 2);
-    ctx.fillStyle = character.isPumping ? '#ff6b6b' : 
-                    character.isPulling ? '#4ecdc4' : '#ffd93d';
-    ctx.fill();
-    ctx.strokeStyle = '#333';
-    ctx.lineWidth = 2;
-    ctx.stroke();
-    
-    // Draw debug info
+
+    // Update board visual angle — smoothly track terrain slope beneath board
+    const terrainSlope = terrain.getSlopeAt(character.x);
+    if (character.airborne) {
+        let angleDiff = terrainSlope - character.boardAngle;
+        if (angleDiff >  BOARD_MAX_ANGULAR_RATE) angleDiff =  BOARD_MAX_ANGULAR_RATE;
+        if (angleDiff < -BOARD_MAX_ANGULAR_RATE) angleDiff = -BOARD_MAX_ANGULAR_RATE;
+        character.boardAngle += angleDiff;
+    } else {
+        character.boardAngle = terrainSlope;
+    }
+
+    // Draw character
+    const drawFn = DRAW_BEAVER ? drawBeaver : drawSimple;
+    drawFn(
+        character.x, character.boardY, character.riderY,
+        character.springLength, character.boardAngle,
+        character.isPumping, character.isPulling
+    );
+
+    // Debug info (text)
     ctx.fillStyle = '#333';
     ctx.font = '14px monospace';
     ctx.fillText(`Spring: ${character.springLength.toFixed(1)}`, 10, 20);
-    ctx.fillText(`Speed: ${character.boardVelX.toFixed(2)}`, 10, 40);
+    ctx.fillText(`Speed: ${Math.abs(character.velX).toFixed(2)}`, 10, 40);
+    ctx.fillText(`Airborne: ${character.airborne}`, 10, 60);
+
+    // Debug spring gauge (top-right)
+    const gaugeX = canvas.width - 50;
+    const gaugeTop = 20;
+    const gaugeHeight = 120;
+    const gaugeWidth = 20;
+
+    // Background
+    ctx.fillStyle = 'rgba(0,0,0,0.15)';
+    ctx.fillRect(gaugeX - gaugeWidth / 2, gaugeTop, gaugeWidth, gaugeHeight);
+
+    // Map spring lengths to gauge positions (top = MAX, bottom = MIN)
+    const lenToY = (len) => gaugeTop + gaugeHeight * (1 - (len - MIN_LENGTH) / (MAX_LENGTH - MIN_LENGTH));
+
+    // Rest length marker
+    const restY = lenToY(REST_LENGTH);
+    ctx.strokeStyle = '#888';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(gaugeX - gaugeWidth / 2 - 4, restY);
+    ctx.lineTo(gaugeX + gaugeWidth / 2 + 4, restY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Target length marker (thin horizontal bar)
+    const targetY = lenToY(character.targetLength);
+    ctx.fillStyle = '#4ecdc4';
+    ctx.fillRect(gaugeX - gaugeWidth / 2 - 2, targetY - 1, gaugeWidth + 4, 3);
+
+    // Current spring length (filled bar from rest line)
+    const currentY = lenToY(character.springLength);
+    const barTop = Math.min(currentY, restY);
+    const barBot = Math.max(currentY, restY);
+    ctx.fillStyle = character.springLength < REST_LENGTH ? '#ff6b6b' : '#ffd93d';
+    ctx.fillRect(gaugeX - gaugeWidth / 2 + 2, barTop, gaugeWidth - 4, barBot - barTop);
+
+    // Current position indicator
+    ctx.fillStyle = '#333';
+    ctx.beginPath();
+    ctx.arc(gaugeX, currentY, 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Labels
+    ctx.fillStyle = '#555';
+    ctx.font = '10px monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText('MAX', gaugeX - gaugeWidth / 2 - 6, gaugeTop + 4);
+    ctx.fillText('MIN', gaugeX - gaugeWidth / 2 - 6, gaugeTop + gaugeHeight + 4);
+    ctx.fillText('REST', gaugeX - gaugeWidth / 2 - 6, restY + 3);
+    ctx.textAlign = 'left';
+
+    // --- Horizontal force bars (below the spring gauge) ---
+    const barBaseX = canvas.width - 110;
+    const barMaxW  = DEBUG_BAR_MAX_W;
+    const barH     = DEBUG_BAR_H;
+    const forceScale = DEBUG_FORCE_SCALE;
+    const forceBarY0 = gaugeTop + gaugeHeight + 30;
+
+    // Helper: draw a centered horizontal bar
+    function drawForceBar(label, value, yPos, posColor, negColor) {
+        // Background
+        ctx.fillStyle = 'rgba(0,0,0,0.1)';
+        ctx.fillRect(barBaseX - barMaxW, yPos, barMaxW * 2, barH);
+
+        // Center line
+        ctx.strokeStyle = '#888';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(barBaseX, yPos);
+        ctx.lineTo(barBaseX, yPos + barH);
+        ctx.stroke();
+
+        // Value bar
+        const barW = Math.min(barMaxW, Math.abs(value) * forceScale);
+        ctx.fillStyle = value >= 0 ? posColor : negColor;
+        if (value >= 0) {
+            ctx.fillRect(barBaseX, yPos + 1, barW, barH - 2);
+        } else {
+            ctx.fillRect(barBaseX - barW, yPos + 1, barW, barH - 2);
+        }
+
+        // Label
+        ctx.fillStyle = '#555';
+        ctx.font = '10px monospace';
+        ctx.textAlign = 'right';
+        ctx.fillText(label, barBaseX - barMaxW - 4, yPos + barH - 1);
+        ctx.textAlign = 'left';
+    }
+
+    drawForceBar('SLOPE', character.debugTangential, forceBarY0, '#4ecdc4', '#ff6b6b');
+    drawForceBar('DRAG', -character.debugFriction, forceBarY0 + barH + 6, '#ffd93d', '#ff6b6b');
 }
 
 // Game loop
@@ -269,58 +810,53 @@ function gameLoop(timestamp) {
 
 // Input handling
 function handleKeyDown(e) {
-    if (e.code === 'Space') {
+    if (e.code === PUMP_KEY) {
         e.preventDefault();
         character.isPumping = true;
-    } else if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+    } else if (e.code === PULL_KEY) {
         e.preventDefault();
         character.isPulling = true;
     }
 }
 
 function handleKeyUp(e) {
-    if (e.code === 'Space') {
+    if (e.code === PUMP_KEY) {
         character.isPumping = false;
-    } else if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+    } else if (e.code === PULL_KEY) {
         character.isPulling = false;
     }
 }
 
-// Touch handling
-let touchStartY = 0;
-
-function handleTouchStart(e) {
-    e.preventDefault();
-    touchStartY = e.touches[0].clientY;
-    character.isPumping = true;
+// Touch / button handling
+function bindButton(id, onPress, onRelease) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const press = (e) => { e.preventDefault(); el.classList.add('pressed');    onPress();   };
+    const release = (e) => {                    el.classList.remove('pressed'); onRelease(); };
+    el.addEventListener('touchstart',  press,   { passive: false });
+    el.addEventListener('touchend',    release, { passive: false });
+    el.addEventListener('touchcancel', release, { passive: false });
+    el.addEventListener('mousedown',   press);
+    el.addEventListener('mouseup',     release);
+    el.addEventListener('mouseleave',  release);
 }
 
-function handleTouchMove(e) {
-    e.preventDefault();
-    const currentY = e.touches[0].clientY;
-    const deltaY = touchStartY - currentY;
-    
-    if (deltaY > 30) {
-        character.isPumping = false;
-        character.isPulling = true;
-    } else {
-        character.isPumping = true;
-        character.isPulling = false;
-    }
-}
-
-function handleTouchEnd(e) {
-    character.isPumping = false;
-    character.isPulling = false;
-}
+bindButton('btn-pull',
+    () => { character.isPulling = true;  character.isPumping = false; },
+    () => { character.isPulling = false; }
+);
+bindButton('btn-pump',
+    () => { character.isPumping = true;  character.isPulling = false; },
+    () => { character.isPumping = false; }
+);
 
 // Event listeners
 document.addEventListener('keydown', handleKeyDown);
 document.addEventListener('keyup', handleKeyUp);
-canvas.addEventListener('touchstart', handleTouchStart, { passive: false });
-canvas.addEventListener('touchmove', handleTouchMove, { passive: false });
-canvas.addEventListener('touchend', handleTouchEnd);
 
-// Initialize and start
-terrain.generate();
+// Initialize character position from terrain
+character.boardY = terrain.getHeightAt(character.x);
+character.riderY = character.boardY - REST_LENGTH;
+
+// Start
 requestAnimationFrame(gameLoop);
