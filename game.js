@@ -13,27 +13,28 @@ canvas.height = 600;
 // ============================================================
 
 // --- Physics ---
+const PHYSICS_MODEL  = 'rigid'; // 'spring' = original mass-on-spring, 'rigid' = direct COM model
 const GRAVITY       = 0.5;
 const FRICTION       = 0.00;  // surface drag coefficient (force ∝ v²)
 const FRICTION_NORMAL_PROP = false; // if true, surface drag also scales with normal force
-const AIR_RESISTANCE = 0.001; // air drag coefficient (deceleration = AIR_RESISTANCE * v²)
-const PUMP_GAIN     = 0.5;    // board force gain from spring extension rate (rider's d²y/dt² effect)
+const AIR_RESISTANCE = 0.0007; // air drag coefficient (deceleration = AIR_RESISTANCE * v²)
+// const PUMP_GAIN     = 0.5;    // board force gain from spring extension rate (rider's d²y/dt² effect)
 
 // --- Character ---
-const RIDER_MASS     = 1.0;    // upper body mass
-const BOARD_MASS     = 0.5;    // lower body + board mass
-const SPRING_K       = 0.55;   // spring stiffness
-const SPRING_DAMP    = 0.30;   // spring velocity damping
+const RIDER_MASS     = 2.0;    // upper body mass
+const BOARD_MASS     = 0.0;    // lower body + board mass
+// const SPRING_K       = 0.55;   // spring stiffness
+// const SPRING_DAMP    = 0.30;   // spring velocity damping
 const REST_LENGTH    = 55;     // neutral leg length (px)
-const MIN_LENGTH     = 25;     // crouched (px)
+const MIN_LENGTH     = 5;     // crouched (px)
 const MAX_LENGTH     = 80;     // extended (px)
 
 // --- Terrain ---
 const TERRAIN_SEED           = 1;  // change for a different run
 const TERRAIN_START_Y        = 300;    // ground height at worldX = 0
 const TERRAIN_MEAN_SLOPE     = 0.25;   // downhill gradient (px drop per px horizontal)
-const TERRAIN_ROLLER_HEIGHT  = 50;     // primary roller amplitude (px) – ~rest length
-const TERRAIN_ROLLER_LENGTH  = 150;    // primary roller wavelength (px) – ~3× height
+const TERRAIN_ROLLER_HEIGHT  = 70;     // primary roller amplitude (px) – ~rest length
+const TERRAIN_ROLLER_LENGTH  = 250;    // primary roller wavelength (px) – ~3× height
 const TERRAIN_DETAIL         = 0.0;    // secondary detail amplitude relative to primary (0-1)
 const TERRAIN_STEP           = 10;      // drawing sample interval (px)
 
@@ -41,14 +42,16 @@ const TERRAIN_STEP           = 10;      // drawing sample interval (px)
 const CAMERA_TARGET_Y        = 300;    // where on screen the mean ground level should sit (px from top)
 const CAMERA_LOOKAHEAD       = 0.30;   // how far ahead of centre the camera leads (0 = centred, 0.5 = right edge)
 const BOARD_MAX_ANGULAR_RATE = 0.02;   // max board rotation speed (radians/frame)
-const CHARACTER              = 'human'; // 'beaver', 'human', or 'debug'
+const CHARACTER              = 'beaver'; // 'beaver', 'human', or 'debug'
 
 // --- Controls ---
-const PUMP_KEY = 'ArrowUp';            // extend legs / push board down
-const PULL_KEY = 'ArrowDown';          // retract legs / lift board up
-const CONTROL_RESPONSE_RATE = 0.08;    // how fast target length tracks input (0-1, 1 = instant)
+const PUMP_KEY = 'ArrowDown';          // extend legs / increase rider height
+const PULL_KEY = 'ArrowUp';            // retract legs / reduce rider height
+const CONTROL_RESPONSE_RATE = 0.2;    // natural frequency of target length filter (higher = faster)
+const CONTROL_DAMPING      = 0.8;     // damping ratio (1 = critical, >1 = overdamped / no overshoot)
 
 // --- Debug ---
+const GAME_SPEED         = 0.70;         // time scale (1 = normal, 0.5 = half speed, 0.25 = quarter)
 const DEBUG_FORCE_SCALE  = 300;         // px per unit force in the force bar gauges
 const DEBUG_BAR_MAX_W    = 80;          // max half-width of each force bar (px)
 const DEBUG_BAR_H        = 10;          // height of each force bar (px)
@@ -106,6 +109,7 @@ const character = {
 
     springLength: REST_LENGTH,
     targetLength: REST_LENGTH,
+    targetVel: 0,                         // velocity of targetLength (for smooth start/stop)
 
     airborne: false,
     boardAngle: 0,        // current visual board angle (smoothed)
@@ -115,7 +119,13 @@ const character = {
 
     // Debug: tracked forces for visualization
     debugFriction: 0,
-    debugTangential: 0
+    debugTangential: 0,
+    debugExtensionRate: 0,    // rate of change of springLength (for gauge)
+
+    // Rigid model: previous frame values for finite-difference acceleration
+    prevRiderY: 0,
+    prevBoardY: 0,
+    prevBoardVelY: 0
 };
 
 // ============================================================
@@ -194,15 +204,19 @@ const terrain = {
     }
 };
 
-// Physics update
-function updatePhysics(dt) {
+// Physics update (spring model)
+function updatePhysicsSpring(dt) {
     // --- 1. Target spring length from controls (smoothed) ---
     let desiredLength = REST_LENGTH;
-    if (character.isPumping) desiredLength = MIN_LENGTH;
-    else if (character.isPulling) desiredLength = MAX_LENGTH;
+    if (character.isPumping) desiredLength = MAX_LENGTH;
+    else if (character.isPulling) desiredLength = MIN_LENGTH;
 
-    // Smoothly ramp toward desired length
-    character.targetLength += (desiredLength - character.targetLength) * CONTROL_RESPONSE_RATE;
+    // Critically-damped second-order spring for jolt-free, overshoot-free control
+    const omega = CONTROL_RESPONSE_RATE;
+    const error = desiredLength - character.targetLength;
+    const accel = omega * omega * error - 2 * CONTROL_DAMPING * omega * character.targetVel;
+    character.targetVel += accel;
+    character.targetLength += character.targetVel;
 
     // --- 2. Vertical spring force ---
     // Spring length = vertical distance, rider always above board
@@ -224,11 +238,11 @@ function updatePhysics(dt) {
     // Spring force magnitude (positive = spring stretched beyond target, wants to contract)
     const springF = SPRING_K * extension + SPRING_DAMP * extensionRate;
 
-    // --- 3. Update rider vertical dynamics ---
-    // Force on rider from spring: +springF pulls rider down when spring stretched
-    // Plus gravity
-    character.riderVelY += springF / RIDER_MASS + GRAVITY;
-    character.riderY += character.riderVelY;
+    // --- 3. Update rider vertical dynamics (grounded only; airborne handled below) ---
+    if (!character.airborne) {
+        character.riderVelY += springF / RIDER_MASS + GRAVITY;
+        character.riderY += character.riderVelY;
+    }
 
     // --- 4. Board dynamics ---
     // Ground reaction force model:
@@ -289,15 +303,24 @@ function updatePhysics(dt) {
     }
 
     if (character.airborne) {
-        // Airborne: vertical spring + gravity on board, air resistance on horizontal
-        character.boardVelY += (-springF) / BOARD_MASS + GRAVITY;
+        // Airborne: rider+board as single projectile, offset = targetLength
+        const totalMassAir = RIDER_MASS + BOARD_MASS;
+        const comVelY = (RIDER_MASS * character.riderVelY + BOARD_MASS * character.boardVelY) / totalMassAir;
+        const comY = (RIDER_MASS * character.riderY + BOARD_MASS * character.boardY) / totalMassAir;
+
+        const newComVelY = comVelY + GRAVITY;
+        const newComY = comY + newComVelY;
+
+        // Distribute around COM: boardY - riderY = targetLength
+        character.boardY = newComY + (RIDER_MASS / totalMassAir) * character.targetLength;
+        character.riderY = character.boardY - character.targetLength;
+        character.boardVelY = newComVelY;
+        character.riderVelY = newComVelY;
 
         // Air resistance on horizontal velocity
         const airDragX = AIR_RESISTANCE * character.velX * Math.abs(character.velX);
         character.velX -= airDragX;
-
         character.x += character.velX;
-        character.boardY += character.boardVelY;
         character.debugFriction = airDragX;
         character.debugTangential = 0;
 
@@ -306,6 +329,7 @@ function updatePhysics(dt) {
         if (character.boardY >= groundY) {
             character.boardY = groundY;
             character.airborne = false;
+            character.riderY = character.boardY - character.targetLength;
 
             // Project velocity onto terrain surface
             const slope = terrain.getSlopeAt(character.x);
@@ -370,7 +394,9 @@ function updatePhysics(dt) {
         }
     }
 
+    const prevSpringLen_s = character.springLength;
     character.springLength = character.boardY - character.riderY;
+    character.debugExtensionRate = character.springLength - prevSpringLen_s;
 
     // --- 6. Scroll terrain to keep character on screen (both directions) ---
     const targetScreenX = canvas.width * (0.5 - CAMERA_LOOKAHEAD);
@@ -398,6 +424,175 @@ function updatePhysics(dt) {
     // Velocities stay the same — they're relative to screen which is moving smoothly
 
     // Re-snap grounded board to terrain surface (avoids drift from float rounding)
+    if (!character.airborne) {
+        character.boardY = terrain.getHeightAt(character.x);
+    }
+}
+
+// Physics dispatch
+function updatePhysics(dt) {
+    if (PHYSICS_MODEL === 'rigid') {
+        updatePhysicsRigid(dt);
+    } else {
+        updatePhysicsSpring(dt);
+    }
+}
+
+// ============================================================
+//  RIGID PHYSICS MODEL (no spring, direct COM control)
+// ============================================================
+
+function updatePhysicsRigid(dt) {
+    // --- 1. Target rider height from controls (smoothed) ---
+    let desiredLength = REST_LENGTH;
+    if (character.isPumping) desiredLength = MAX_LENGTH;
+    else if (character.isPulling) desiredLength = MIN_LENGTH;
+    // Critically-damped second-order spring for jolt-free, overshoot-free control
+    const omega = CONTROL_RESPONSE_RATE;
+    const errorR = desiredLength - character.targetLength;
+    const accelR = omega * omega * errorR - 2 * CONTROL_DAMPING * omega * character.targetVel;
+    character.targetVel += accelR;
+    character.targetLength += character.targetVel;
+
+    // --- 2. Store previous rider Y for acceleration computation ---
+    const prevRiderY = character.riderY;
+
+    if (!character.airborne) {
+        // --- 3a. Grounded: board follows terrain, rider at fixed offset above ---
+        // Move horizontally first
+        const prevBoardY = character.boardY;
+        character.x += character.velX;
+        character.boardY = terrain.getHeightAt(character.x);
+
+        // Rider is at controlled height above board
+        character.riderY = character.boardY - character.targetLength;
+
+        // --- 4a. Compute board's vertical acceleration (finite difference) ---
+        // The ground reaction force depends only on what the terrain is doing
+        // to the system, NOT the rider's voluntary leg extension/retraction.
+        // We use the board's vertical acceleration (terrain-following) to derive
+        // the reaction force, then add gravity for the full picture.
+        const newBoardVelY = character.boardY - prevBoardY;
+        const boardAccelY = newBoardVelY - character.prevBoardVelY;
+        character.prevBoardVelY = newBoardVelY;
+
+        // Also track rider velocity for airborne transitions
+        const newRiderVelY = character.riderY - prevRiderY;
+        character.riderVelY = newRiderVelY;
+
+        // --- 5a. Reaction force ---
+        // The board follows the terrain rigidly. The reaction force must:
+        //   1. Support the system's weight: totalMass * GRAVITY
+        //   2. Provide the centripetal force for terrain curvature: totalMass * boardAccelY
+        // So: reactionY (upward, negative in screen coords) = totalMass * (boardAccelY - GRAVITY)
+        // where boardAccelY is the terrain-imposed vertical acceleration.
+        const totalMass = RIDER_MASS + BOARD_MASS;
+        const reactionY = totalMass * (boardAccelY - GRAVITY);
+
+        // The reaction force is normal to the terrain surface.
+        // Its horizontal component drives horizontal acceleration.
+        const slope = terrain.getSlopeAt(character.x);
+        const sinS = Math.sin(slope), cosS = Math.cos(slope);
+
+        // Normal force (into ground) — if negative, liftoff
+        // reaction is the vertical component of the full normal force:
+        // reactionY = -N * cosS  =>  N = -reactionY / cosS
+        const N = -reactionY / Math.max(cosS, 0.01);
+
+        if (N < 0) {
+            // --- Liftoff! ---
+            character.airborne = true;
+            character.boardVelY = character.velX * sinS / Math.max(cosS, 0.01);
+            character.debugFriction = 0;
+            character.debugTangential = 0;
+        } else {
+            // Horizontal component of reaction force: N * sinS
+            // This acts as tangential acceleration
+            const fHoriz = N * sinS;
+            character.velX += fHoriz / totalMass;
+
+            // Surface friction
+            const fricDecel = FRICTION * character.velX * Math.abs(character.velX);
+            character.velX -= fricDecel;
+
+            // Air resistance
+            const airDragDecel = AIR_RESISTANCE * character.velX * Math.abs(character.velX);
+            character.velX -= airDragDecel;
+
+            // Debug values (as horizontal accelerations)
+            character.debugTangential = fHoriz / totalMass;
+            character.debugFriction = Math.abs(fricDecel) + Math.abs(airDragDecel);
+        }
+    }
+
+    if (character.airborne) {
+        // --- 3b. Airborne: rider+board as single projectile, offset = targetLength ---
+        const totalMass = RIDER_MASS + BOARD_MASS;
+        const comVelY = (RIDER_MASS * character.riderVelY + BOARD_MASS * character.boardVelY) / totalMass;
+        const comY = (RIDER_MASS * character.riderY + BOARD_MASS * character.boardY) / totalMass;
+
+        const newComVelY = comVelY + GRAVITY;
+        const newComY = comY + newComVelY;
+
+        // Distribute around COM: boardY - riderY = targetLength
+        character.boardY = newComY + (RIDER_MASS / totalMass) * character.targetLength;
+        character.riderY = character.boardY - character.targetLength;
+        character.boardVelY = newComVelY;
+        character.riderVelY = newComVelY;
+
+        // Air resistance on horizontal velocity
+        const airDragX = AIR_RESISTANCE * character.velX * Math.abs(character.velX);
+        character.velX -= airDragX;
+        character.x += character.velX;
+
+        character.debugFriction = Math.abs(airDragX);
+        character.debugTangential = 0;
+
+        // --- Landing check ---
+        const groundY = terrain.getHeightAt(character.x);
+        if (character.boardY >= groundY) {
+            character.boardY = groundY;
+            character.airborne = false;
+
+            // Project velocity onto terrain surface
+            const slope = terrain.getSlopeAt(character.x);
+            const cosS = Math.cos(slope), sinS = Math.sin(slope);
+            const speed = character.velX * cosS + character.boardVelY * sinS;
+            character.velX = speed * cosS;
+            character.boardVelY = 0;
+
+            // Snap rider to correct height above board
+            character.riderY = character.boardY - character.targetLength;
+            // Set riderVelY to terrain-following velocity so finite-difference
+            // acceleration doesn't spike on the first grounded frame
+            const landSlope = terrain.getSlopeAt(character.x);
+            character.riderVelY = character.velX * Math.sin(landSlope) / Math.max(Math.cos(landSlope), 0.01);
+        }
+    }
+
+    const prevSpringLen_r = character.springLength;
+    character.springLength = character.boardY - character.riderY;
+    character.debugExtensionRate = character.springLength - prevSpringLen_r;
+
+    // --- Camera scrolling (shared with spring model) ---
+    const targetScreenX = canvas.width * (0.5 - CAMERA_LOOKAHEAD);
+    const shiftX = character.x - targetScreenX;
+    if (Math.abs(shiftX) > 0.5) {
+        character.x -= shiftX;
+        terrain.worldOffset += shiftX;
+    }
+
+    const worldX = character.x + terrain.worldOffset;
+    const activeSlope = DEBUG_FLAT_TERRAIN ? DEBUG_TERRAIN_SLOPE : TERRAIN_MEAN_SLOPE;
+    const meanGroundY = TERRAIN_START_Y + worldX * activeSlope;
+    const targetOffsetY = meanGroundY - CAMERA_TARGET_Y;
+    const prevOffsetY = terrain.worldOffsetY;
+    terrain.worldOffsetY += (targetOffsetY - terrain.worldOffsetY) * 0.05;
+
+    const deltaY = terrain.worldOffsetY - prevOffsetY;
+    character.riderY  -= deltaY;
+    character.boardY  -= deltaY;
+
     if (!character.airborne) {
         character.boardY = terrain.getHeightAt(character.x);
     }
@@ -467,7 +662,7 @@ function drawHuman(x, boardY, riderY, springLen, boardAngle, isPumping, isPullin
     ctx.save();
     ctx.translate(x, boardY);
     ctx.rotate(boardAngle);
-    ctx.fillStyle = '#2266aa';
+    ctx.fillStyle = '#ff5420';
     ctx.beginPath();
     ctx.moveTo(-28, 0);
     ctx.quadraticCurveTo(-32, -4, -26, -4);
@@ -476,7 +671,7 @@ function drawHuman(x, boardY, riderY, springLen, boardAngle, isPumping, isPullin
     ctx.lineTo(-28, 0);
     ctx.closePath();
     ctx.fill();
-    ctx.strokeStyle = '#1a4d80';
+    ctx.strokeStyle = '#ff6600';
     ctx.lineWidth = 1;
     ctx.stroke();
     ctx.restore();
@@ -933,8 +1128,8 @@ function draw() {
     ctx.fillStyle = 'rgba(0,0,0,0.15)';
     ctx.fillRect(gaugeX - gaugeWidth / 2, gaugeTop, gaugeWidth, gaugeHeight);
 
-    // Map spring lengths to gauge positions (top = MAX, bottom = MIN)
-    const lenToY = (len) => gaugeTop + gaugeHeight * (1 - (len - MIN_LENGTH) / (MAX_LENGTH - MIN_LENGTH));
+    // Map spring lengths to gauge positions (top = MIN/crouched, bottom = MAX/extended)
+    const lenToY = (len) => gaugeTop + gaugeHeight * ((len - MIN_LENGTH) / (MAX_LENGTH - MIN_LENGTH));
 
     // Rest length marker
     const restY = lenToY(REST_LENGTH);
@@ -969,9 +1164,54 @@ function draw() {
     ctx.fillStyle = '#555';
     ctx.font = '10px monospace';
     ctx.textAlign = 'right';
-    ctx.fillText('MAX', gaugeX - gaugeWidth / 2 - 6, gaugeTop + 4);
-    ctx.fillText('MIN', gaugeX - gaugeWidth / 2 - 6, gaugeTop + gaugeHeight + 4);
+    ctx.fillText('MIN', gaugeX - gaugeWidth / 2 - 6, gaugeTop + 4);
+    ctx.fillText('MAX', gaugeX - gaugeWidth / 2 - 6, gaugeTop + gaugeHeight + 4);
     ctx.fillText('REST', gaugeX - gaugeWidth / 2 - 6, restY + 3);
+    ctx.textAlign = 'left';
+
+    // --- Extension rate gauge (second vertical bar, right of spring gauge) ---
+    const rateGaugeX = gaugeX + 40;
+    const rateMax = 3;   // max expected rate (px/frame) for full gauge deflection
+
+    // Background
+    ctx.fillStyle = 'rgba(0,0,0,0.15)';
+    ctx.fillRect(rateGaugeX - gaugeWidth / 2, gaugeTop, gaugeWidth, gaugeHeight);
+
+    // Center line (rate = 0)
+    const rateMidY = gaugeTop + gaugeHeight / 2;
+    ctx.strokeStyle = '#888';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(rateGaugeX - gaugeWidth / 2 - 4, rateMidY);
+    ctx.lineTo(rateGaugeX + gaugeWidth / 2 + 4, rateMidY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Rate bar (extends up for retraction / negative rate, down for extension / positive rate)
+    const rate = character.debugExtensionRate;
+    const rateFrac = Math.min(1, Math.abs(rate) / rateMax);
+    const rateBarH = rateFrac * (gaugeHeight / 2);
+    ctx.fillStyle = rate >= 0 ? '#ffd93d' : '#ff6b6b'; // yellow = extending, red = retracting
+    if (rate >= 0) {
+        ctx.fillRect(rateGaugeX - gaugeWidth / 2 + 2, rateMidY, gaugeWidth - 4, rateBarH);
+    } else {
+        ctx.fillRect(rateGaugeX - gaugeWidth / 2 + 2, rateMidY - rateBarH, gaugeWidth - 4, rateBarH);
+    }
+
+    // Current rate indicator dot
+    const rateDotY = rateMidY + (rate / rateMax) * (gaugeHeight / 2);
+    const clampedDotY = Math.max(gaugeTop, Math.min(gaugeTop + gaugeHeight, rateDotY));
+    ctx.fillStyle = '#333';
+    ctx.beginPath();
+    ctx.arc(rateGaugeX, clampedDotY, 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Labels
+    ctx.fillStyle = '#555';
+    ctx.font = '10px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('dH', rateGaugeX, gaugeTop - 4);
     ctx.textAlign = 'left';
 
     // --- Horizontal force bars (below the spring gauge) ---
@@ -1012,7 +1252,7 @@ function draw() {
         ctx.textAlign = 'left';
     }
 
-    drawForceBar('SLOPE', character.debugTangential, forceBarY0, '#4ecdc4', '#ff6b6b');
+    drawForceBar('SLOPE', character.debugTangential, forceBarY0, '#11a096', '#ff6b6b');
     drawForceBar('DRAG', -character.debugFriction, forceBarY0 + barH + 6, '#ffd93d', '#ff6b6b');
 }
 
@@ -1021,21 +1261,73 @@ let lastTimestamp = 0;
 let accumulator  = 0;
 const TICK_MS    = 16;           // fixed physics timestep
 
+// Snapshot of visual state for interpolation between physics ticks
+const prevState = {
+    x: 0, boardY: 0, riderY: 0, springLength: 0,
+    worldOffset: 0, worldOffsetY: 0
+};
+
+function snapshotState() {
+    prevState.x            = character.x;
+    prevState.boardY       = character.boardY;
+    prevState.riderY       = character.riderY;
+    prevState.springLength = character.springLength;
+    prevState.worldOffset  = terrain.worldOffset;
+    prevState.worldOffsetY = terrain.worldOffsetY;
+}
+
 function gameLoop(timestamp) {
     const elapsed = timestamp - lastTimestamp;
     lastTimestamp = timestamp;
     game.time = timestamp;
 
-    // Accumulate real time, but cap to avoid spiral of death after tab-away
-    accumulator += Math.min(elapsed, 64);
+    // Accumulate real time, scaled by GAME_SPEED; cap to avoid spiral of death after tab-away
+    accumulator += Math.min(elapsed, 64) * GAME_SPEED;
 
-    // Step physics in fixed increments
+    // Step physics in fixed increments, snapshotting before each tick
+    let ticked = false;
     while (accumulator >= TICK_MS) {
+        snapshotState();
         updatePhysics(TICK_MS);
         accumulator -= TICK_MS;
+        ticked = true;
     }
 
-    draw();
+    // Interpolate visual state between previous and current physics state
+    // to eliminate jitter at low GAME_SPEED.
+    if (ticked) {
+        const alpha = accumulator / TICK_MS;  // 0 = previous tick, 1 = current tick
+        const lerp = (a, b) => a + (b - a) * alpha;
+
+        // Save true physics state
+        const trueX            = character.x;
+        const trueBoardY       = character.boardY;
+        const trueRiderY       = character.riderY;
+        const trueSpringLen    = character.springLength;
+        const trueWorldOffset  = terrain.worldOffset;
+        const trueWorldOffsetY = terrain.worldOffsetY;
+
+        // Interpolate for rendering
+        character.x            = lerp(prevState.x,            trueX);
+        character.boardY       = lerp(prevState.boardY,       trueBoardY);
+        character.riderY       = lerp(prevState.riderY,       trueRiderY);
+        character.springLength = lerp(prevState.springLength,  trueSpringLen);
+        terrain.worldOffset    = lerp(prevState.worldOffset,  trueWorldOffset);
+        terrain.worldOffsetY   = lerp(prevState.worldOffsetY, trueWorldOffsetY);
+
+        draw();
+
+        // Restore true physics state so next tick starts from correct position
+        character.x            = trueX;
+        character.boardY       = trueBoardY;
+        character.riderY       = trueRiderY;
+        character.springLength = trueSpringLen;
+        terrain.worldOffset    = trueWorldOffset;
+        terrain.worldOffsetY   = trueWorldOffsetY;
+    } else {
+        // No tick this frame — just redraw at the same interpolated position as last time
+        draw();
+    }
     
     if (game.running) {
         requestAnimationFrame(gameLoop);
@@ -1076,12 +1368,12 @@ function bindButton(id, onPress, onRelease) {
 }
 
 bindButton('btn-pull',
-    () => { character.isPumping = true;  character.isPulling = false; },
-    () => { character.isPumping = false; }
-);
-bindButton('btn-pump',
     () => { character.isPulling = true;  character.isPumping = false; },
     () => { character.isPulling = false; }
+);
+bindButton('btn-pump',
+    () => { character.isPumping = true;  character.isPulling = false; },
+    () => { character.isPumping = false; }
 );
 
 // Event listeners
@@ -1091,6 +1383,15 @@ document.addEventListener('keyup', handleKeyUp);
 // Initialize character position from terrain
 character.boardY = terrain.getHeightAt(character.x);
 character.riderY = character.boardY - REST_LENGTH;
+character.prevBoardY = character.boardY;
+character.prevRiderY = character.riderY;
+// Set initial velocities to terrain-following velocity for rigid model
+const initSlope = terrain.getSlopeAt(character.x);
+character.riderVelY = character.velX * Math.sin(initSlope) / Math.max(Math.cos(initSlope), 0.01);
+character.prevBoardVelY = character.velX * Math.sin(initSlope) / Math.max(Math.cos(initSlope), 0.01);
+
+// Initialize interpolation snapshot
+snapshotState();
 
 // Start
 requestAnimationFrame(gameLoop);

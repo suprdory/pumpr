@@ -36,8 +36,8 @@ COMPLETED (v0.1)
    - Mass: Rider's center of mass, connected to board by spring
    - Spring dynamics with configurable constants:
      * REST_LENGTH: 50px (neutral stance)
-     * MIN_LENGTH: 25px (crouched/pumping)
-     * MAX_LENGTH: 80px (extended/pulling)
+     * MIN_LENGTH: 25px (crouched/pulling)
+     * MAX_LENGTH: 80px (extended/pumping)
      * SPRING_CONSTANT: 0.15
      * DAMPING: 0.92
 
@@ -47,8 +47,8 @@ COMPLETED (v0.1)
    - Linear interpolation for height/slope queries
 
 4. Controls:
-   - Keyboard: SPACE = pump, SHIFT = pull
-   - Touch: Touch = pump, Swipe up = pull
+   - Keyboard: Arrow Down = pump (extend), Arrow Up = pull (retract)
+   - Touch: ▼ button = pump, ▲ button = pull
 
 5. Basic rendering:
    - Sky gradient background
@@ -114,9 +114,9 @@ TECHNICAL NOTES FOR CONTINUATION
 KEY PHYSICS CONCEPTS
 --------------------
 The core mechanic relies on Newton's 3rd law:
-- When rider PUMPS (compresses spring), they push INTO the ground
+- When rider PUMPS (extends legs), they push INTO the ground
   -> At dip bottom: increases normal force = more grip = can accelerate
-- When rider PULLS (extends spring), they lift weight FROM ground
+- When rider PULLS (retracts legs), they lift weight FROM ground
   -> At crest top: reduces normal force = less friction = maintain speed
 
 Current implementation has the framework but the speed gain from proper
