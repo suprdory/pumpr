@@ -1,7 +1,7 @@
 ================================================================================
 PUMPR - Snowboard Pumping Game
 Project Summary & Continuation Guide
-Last Updated: 2026-03-18
+Last Updated: 2026-03-23
 ================================================================================
 
 CONCEPT
@@ -9,7 +9,8 @@ CONCEPT
 A 2D side-scrolling snowboard game focused on the "pumping" mechanic - using
 body weight transfer to gain speed on terrain without pushing or pedaling.
 Similar to how skateboarders pump on halfpipes or BMX riders pump through
-rollers.
+rollers. The default character is a beaver riding its own flat tail as a
+snowboard.
 
 LONG TERM GOAL
 --------------
@@ -21,46 +22,109 @@ down) at the bottom of dips and pulling (lifting weight) over crests.
 TECH STACK
 ----------
 - Vanilla JavaScript (no frameworks)
-- HTML5 Canvas for rendering
+- HTML5 Canvas for rendering (800×600 logical, aspect-ratio preserved)
 - Target: Touchscreen devices + keyboard controls
 
 ================================================================================
 CURRENT IMPLEMENTATION STATUS
 ================================================================================
 
-COMPLETED (v0.1)
+COMPLETED (v0.2)
 ----------------
-1. Basic HTML page with canvas (800x600)
-2. Character physics model:
-   - Board: Contact point that follows terrain
-   - Mass: Rider's center of mass, connected to board by spring
-   - Spring dynamics with configurable constants:
-     * REST_LENGTH: 50px (neutral stance)
-     * MIN_LENGTH: 25px (crouched/pulling)
-     * MAX_LENGTH: 80px (extended/pumping)
-     * SPRING_CONSTANT: 0.15
-     * DAMPING: 0.92
 
-3. Simple procedural terrain:
-   - Rolling hills using sine waves
-   - Infinite scrolling (generates new terrain as you move)
-   - Linear interpolation for height/slope queries
+1. Responsive HTML layout:
+   - Full-viewport flex layout (100dvh) with 2:1 canvas-to-buttons ratio
+   - Canvas preserves 4:3 aspect ratio, scales to fit
+   - Touch button zone: diagonal split (top-left triangle = Pull ▲,
+     bottom-right triangle = Pump ▼) using CSS clip-path
+   - Button zone auto-hides on desktop (hover+fine pointer media query)
+   - Keyboard hint shown on desktop: "↑ Pull | ↓ Pump"
 
-4. Controls:
-   - Keyboard: Arrow Down = pump (extend), Arrow Up = pull (retract)
-   - Touch: ▼ button = pump, ▲ button = pull
+2. Two physics models (switchable via PHYSICS_MODEL constant):
+   a) 'spring' — Original mass-on-spring model:
+      - Rider mass connected to board by configurable spring (K, damping)
+      - Spring force drives rider vertical dynamics
+      - Pump gain from extension rate feeds into board reaction force
+   b) 'rigid' — Direct COM model (CURRENT DEFAULT):
+      - No spring; rider height directly controlled at targetLength
+      - Board follows terrain rigidly; rider positioned at offset above
+      - Reaction force derived from board's terrain-following acceleration
+        (finite-difference second derivative)
+      - Normal force N = -reactionY / cos(slope); N < 0 triggers liftoff
 
-5. Basic rendering:
-   - Sky gradient background
-   - White snow terrain
-   - Green board (rotates with slope)
-   - Colored circle for rider (yellow=neutral, red=pump, cyan=pull)
-   - Debug display: spring length, speed
+3. Seeded procedural terrain (pure-function, no stored point array):
+   - Deterministic value noise with cosine interpolation (seedHash)
+   - Primary rollers: configurable wavelength (250px) & amplitude (70px)
+   - Secondary detail layer (shorter wavelength, proportional amplitude)
+   - Constant mean downhill slope (TERRAIN_MEAN_SLOPE = 0.25)
+   - Helper functions: heightAtWorld(wx), getHeightAt(sx), getSlopeAt(sx),
+     getCurvatureAt(sx) — all screen-space aware via worldOffset/worldOffsetY
+   - DEBUG_FLAT_TERRAIN mode for testing on constant slope
+
+4. Airborne mechanics:
+   - Liftoff when normal force goes negative (speed too high for curvature)
+   - Projectile motion: rider+board as single COM with gravity
+   - Air resistance on horizontal velocity
+   - Landing: velocity projected onto terrain surface at contact
+   - Spring length clamping with momentum conservation (airborne & grounded)
+
+5. Smooth control system:
+   - Critically-damped second-order filter on targetLength
+   - Configurable response rate (CONTROL_RESPONSE_RATE) & damping ratio
+   - Jolt-free, overshoot-free transitions between pump/neutral/pull
+
+6. Camera system:
+   - Horizontal: keeps character at configurable lookahead position
+   - Vertical: smoothly tracks mean slope height (not undulations)
+   - Both axes apply offsets to screen-space coordinates each frame
+
+7. Three character renderers (switchable via CHARACTER constant):
+   a) 'beaver' (DEFAULT) — Detailed beaver side-profile:
+      - Flat tail doubles as the snowboard
+      - Body, legs, arms, head with cheek puffs, muzzle, buck teeth
+      - Proportional limb compression/extension with pump/pull
+      - Forward lean when crouching
+   b) 'human' — Side-profile snowboarder:
+      - Orange snowboard, red jacket, blue pants, helmet + goggles
+      - Articulated legs (knees bend), arms, boots, gloves
+      - Forward lean and torso tilt when crouching
+   c) 'debug' — Simple visualization:
+      - Green board rectangle, colored circle (yellow/red/cyan by state)
+      - Spring line connecting board to rider mass
+
+8. Controls:
+   - Keyboard: ArrowDown = pump (extend), ArrowUp = pull (retract)
+   - Touch: triangle buttons (pull top-left, pump bottom-right)
+   - Button press/release with visual feedback (brightness filter)
+   - Mutual exclusion: pressing one cancels the other on touch
+
+9. Fixed-timestep game loop with interpolation:
+   - 16ms fixed physics tick, decoupled from render framerate
+   - Accumulator pattern with 64ms cap (prevents spiral of death)
+   - State snapshot + lerp interpolation for smooth rendering
+   - GAME_SPEED multiplier for slow-motion debugging
+
+10. Debug HUD:
+    - Text readouts: spring length, speed, airborne state
+    - Spring gauge (vertical bar): current length vs rest vs target
+    - Extension rate gauge (vertical bar): rate of height change
+    - Force bars (horizontal): slope tangential force, drag force
+    - Configurable scales (DEBUG_FORCE_SCALE, DEBUG_BAR_MAX_W, etc.)
+
+11. Extensive tunable parameters (~30 constants at top of game.js):
+    - Physics: gravity, friction, air resistance, rider/board mass
+    - Terrain: seed, slope, roller height/length, detail level
+    - Character: rest/min/max leg length
+    - Camera: target Y, lookahead, board angular rate limit
+    - Controls: response rate, damping ratio
+    - Debug: game speed, force scale, flat terrain mode
+    - Initial state: start position, velocity, world offset
 
 FILES
 -----
-- index.html    : Page structure, styling, canvas element
-- game.js       : All game logic (physics, terrain, rendering, input)
+- index.html    : Page structure, responsive layout, touch button styling
+- game.js       : All game logic (~1400 lines):
+                  physics, terrain, character rendering, input, game loop
 
 ================================================================================
 PLANNED FEATURES / TODO
@@ -68,17 +132,20 @@ PLANNED FEATURES / TODO
 
 PHYSICS IMPROVEMENTS (Priority: High)
 -------------------------------------
-[ ] Better pump/pull effect on speed - currently minimal impact
-[ ] Implement proper energy transfer: pump at dip bottom = speed gain
-[ ] Add momentum conservation when terrain curvature changes
-[ ] Consider adding airtime mechanics (small jumps off crests)
+[ ] Better pump/pull effect on speed — rigid model reaction force is
+    purely terrain-driven; rider's active leg extension doesn't yet
+    add energy. Need to incorporate rider's d²(legLength)/dt² into
+    the tangential force budget.
+[ ] Tune friction and air resistance for satisfying feel
+[ ] Consider re-introducing spring model elements into rigid model
+    for more dynamic feel
 
 TERRAIN GENERATION (Priority: High)
 -----------------------------------
-[ ] More interesting procedural generation (varied features)
-[ ] Add terrain types: rollers, berms, drops, flat sections
-[ ] Difficulty progression (steeper, more technical terrain)
-[ ] Seeded generation for shareable "runs"
+[ ] More interesting procedural features (varied roller sizes, flat
+    sections, steep drops, tabletops, step-ups)
+[ ] Difficulty progression (steeper / more technical as distance grows)
+[ ] Additional noise octaves or hand-designed feature injection
 
 GAME MECHANICS (Priority: Medium)
 ---------------------------------
@@ -89,10 +156,10 @@ GAME MECHANICS (Priority: Medium)
 
 VISUALS (Priority: Medium)
 --------------------------
-[ ] Proper character sprite/animation (stick figure at minimum)
 [ ] Particle effects (snow spray, speed lines)
 [ ] Background parallax layers (mountains, trees)
 [ ] Day/night or weather variations
+[ ] Trail / track marks on snow
 
 AUDIO (Priority: Low)
 ---------------------
@@ -103,9 +170,9 @@ AUDIO (Priority: Low)
 POLISH (Priority: Low)
 ----------------------
 [ ] Start screen / menu
-[ ] Mobile-responsive canvas sizing
-[ ] Settings (sensitivity, controls)
-[ ] Tutorial / how-to-play
+[ ] Settings UI (sensitivity, controls, physics model, character)
+[ ] Tutorial / how-to-play overlay
+[ ] Remove or toggle debug HUD for release builds
 
 ================================================================================
 TECHNICAL NOTES FOR CONTINUATION
@@ -115,32 +182,74 @@ KEY PHYSICS CONCEPTS
 --------------------
 The core mechanic relies on Newton's 3rd law:
 - When rider PUMPS (extends legs), they push INTO the ground
-  -> At dip bottom: increases normal force = more grip = can accelerate
+  -> At dip bottom: increases normal force → more grip → can accelerate
 - When rider PULLS (retracts legs), they lift weight FROM ground
-  -> At crest top: reduces normal force = less friction = maintain speed
+  -> At crest top: reduces normal force → less friction → maintain speed
 
-Current implementation has the framework but the speed gain from proper
-pump timing is subtle. This needs tuning.
+Two physics models exist side-by-side (PHYSICS_MODEL selector):
+- 'rigid': Board rigidly follows terrain; reaction force computed from
+  board's vertical acceleration (finite difference). Cleaner feel but
+  rider's active pumping doesn't yet inject energy into horizontal speed.
+- 'spring': Classic mass-on-spring with PUMP_GAIN parameter driving
+  tangential force from extension rate. More dynamic but harder to tune.
 
-CODE STRUCTURE
+The rigid model is the current default. The spring model constants
+(SPRING_K, SPRING_DAMP, PUMP_GAIN) are commented out since they're
+unused in rigid mode.
+
+TERRAIN SYSTEM
 --------------
-game.js is organized as:
-1. Constants (physics params)
-2. Game state object
-3. Character object (board + mass positions/velocities)
-4. Terrain object (points array, generate/query/draw methods)
-5. updatePhysics() - called each frame
-6. draw() - renders everything
-7. gameLoop() - requestAnimationFrame loop
-8. Input handlers (keyboard + touch)
-9. Initialization
+Terrain is now purely functional — no stored point array. Any world-X
+coordinate can be queried for height, slope, or curvature via
+deterministic seeded value noise. This eliminates the old issues with
+absolute X coordinates and scroll offset inconsistencies.
+
+The noise uses integer hashing (seedHash) with cosine interpolation
+(valueNoise). Two octaves: primary rollers + secondary detail.
+
+CONTROL SMOOTHING
+-----------------
+Target leg length uses a critically-damped second-order system:
+  accel = ω² × error − 2ζω × velocity
+This prevents jarring jumps when pump/pull buttons are pressed or
+released, and avoids overshoot (ζ = CONTROL_DAMPING, default 0.8).
+
+GAME LOOP
+---------
+Fixed-timestep (16ms ticks) with accumulator. Visual state is
+interpolated between the previous and current physics snapshots
+using lerp(alpha). GAME_SPEED scales the accumulator input for
+slow-motion debugging. State is restored after rendering so physics
+always advances from the true (un-interpolated) state.
+
+CODE STRUCTURE (game.js)
+------------------------
+1.  Tunable constants / parameters (~lines 1-65)
+2.  Seeded noise utilities (seedHash, valueNoise)
+3.  Game state object
+4.  Character state object (positions, velocities, flags, debug values)
+5.  Terrain object (pure-function heightAtWorld, screen-space helpers, draw)
+6.  updatePhysicsSpring() — spring physics model
+7.  updatePhysicsRigid()  — rigid/direct-COM physics model
+8.  updatePhysics()       — dispatcher based on PHYSICS_MODEL
+9.  drawSimple()          — debug character renderer
+10. drawHuman()           — human snowboarder renderer
+11. drawBeaver()          — beaver character renderer
+12. draw()                — main render function (terrain, character, HUD)
+13. Game loop (fixed timestep + interpolation)
+14. Input handlers (keyboard + touch button binding)
+15. Initialization (snap to terrain, set initial velocities, start loop)
 
 KNOWN ISSUES
 ------------
-- Terrain generation uses absolute X coordinates mixed with scroll offset
-  which can cause slight inconsistencies
+- Rider's active pumping doesn't add energy in rigid model — the
+  reaction force is purely terrain-driven. This is the main missing
+  piece for satisfying gameplay.
+- Spring model constants (SPRING_K, SPRING_DAMP, PUMP_GAIN) are
+  commented out — spring model will error if selected without
+  uncommenting them.
 - No bounds checking if player somehow goes backwards
-- Touch controls could be more intuitive (maybe two-zone tap instead)
+- Debug HUD is always visible (no toggle)
 
 ================================================================================
 HOW TO RUN
@@ -148,8 +257,18 @@ HOW TO RUN
 Simply open index.html in a web browser. No build step or server required.
 
 For development, use browser dev tools console to inspect game state:
-- character.boardVelX shows current speed
-- character.springLength shows current spring compression
-- terrain.points shows terrain data
+- character.velX          — current horizontal speed (px/frame)
+- character.springLength  — current leg extension (px)
+- character.airborne      — whether rider is in the air
+- character.targetLength  — smoothed control target
+- terrain.worldOffset     — camera's world-X scroll position
+- terrain.heightAtWorld(x)— query terrain height at any world coordinate
+
+Key constants to tweak (top of game.js):
+- PHYSICS_MODEL           — 'rigid' or 'spring'
+- CHARACTER               — 'beaver', 'human', or 'debug'
+- GAME_SPEED              — slow-motion multiplier (0.25–1.0)
+- TERRAIN_SEED            — change for a different terrain layout
+- TERRAIN_ROLLER_HEIGHT/LENGTH — shape of the hills
 
 ================================================================================
